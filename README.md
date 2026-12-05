@@ -234,6 +234,7 @@ Measured on Python 3.13 comparing standard `threading.Lock` against Atomix STM u
 
 - **Hotspot Contention**: When multiple threads contend on a single shared `Ref`, Atomix resolves conflicts with adaptive contention backoff, guaranteeing zero lost updates.
 - **Disjoint Concurrency**: When threads operate across independent `Ref` sets, the TL2 commit engine commits in parallel across cores without serializing, achieving up to 17,500 operations per second in pure Python.
+- **Benchmark Context**: `threading.Lock` on a single counter executes at C-level without MVCC snapshots, retry/rollback tracking, or multi-ref composability; STM is designed for deadlock-free multi-object coordination rather than single-counter increments. Throughput drops at 16 threads under standard GIL scheduling and CPU oversubscription beyond physical cores (use a free-threaded `python3.13t` / `PYTHON_GIL=0` build for true multi-core scaling).
 
 ---
 
