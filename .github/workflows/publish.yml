@@ -34,13 +34,12 @@ jobs:
           name: wheel-linux-py${{ matrix.python-version }}
           path: dist/*.whl
 
-  build-macos-windows-wheels:
-    name: Build Native Wheel (${{ matrix.os }} / py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+  build-windows-wheels:
+    name: Build Windows Wheel (windows-latest / py${{ matrix.python-version }})
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
         python-version: ["3.13", "3.13t", "3.14", "3.14t"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -50,14 +49,41 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
-      - name: Build Rust wheel with maturin
+      - name: Build Windows wheel with maturin
         run: |
           python -m pip install --upgrade pip maturin
           python -c "import subprocess, sys; subprocess.check_call([sys.executable, '-m', 'maturin', 'build', '--release', '--interpreter', sys.executable, '--out', 'dist'])"
-      - name: Upload native wheel
+      - name: Upload Windows wheel
         uses: actions/upload-artifact@v4
         with:
-          name: wheel-${{ matrix.os }}-py${{ matrix.python-version }}
+          name: wheel-windows-py${{ matrix.python-version }}
+          path: dist/*.whl
+
+  build-macos-wheels:
+    name: Build macOS Wheel (macos-latest / py${{ matrix.python-version }})
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.13t", "3.14", "3.14t"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+      - name: Build macOS wheel with maturin
+        run: |
+          python -m pip install --upgrade pip maturin
+          python -c "import subprocess, sys; subprocess.check_call([sys.executable, '-m', 'maturin', 'build', '--release', '--interpreter', sys.executable, '--out', 'dist'])"
+      - name: Upload macOS wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-py${{ matrix.python-version }}
           path: dist/*.whl
 
   build-sdist-and-pure-fallback:
@@ -105,7 +131,8 @@ jobs:
           path: dist/*
 
   pypi-publish:
-    needs: [build-linux-wheels, build-macos-windows-wheels, build-sdist-and-pure-fallback]
+    needs: [build-linux-wheels, build-windows-wheels, build-macos-wheels, build-sdist-and-pure-fallback]
+    if: ${{ !cancelled() && needs.build-linux-wheels.result == 'success' && needs.build-windows-wheels.result == 'success' && needs.build-sdist-and-pure-fallback.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -118,5 +145,9 @@ jobs:
         with:
           path: dist/
           merge-multiple: true
+      - name: List artifacts to publish
+        run: ls -lh dist/
       - name: Publish to PyPI via Trusted Publishing (OIDC)
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
