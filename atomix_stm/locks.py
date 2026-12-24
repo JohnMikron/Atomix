@@ -123,7 +123,7 @@ class SeqLock(Generic[T]):
 
     def read(self) -> T:
         if self._native is not None:
-            return self._native.read()  # type: ignore[no-any-return]
+            return self._native.read()
         spins: int = 0
         max_spins: int = 100000
         while True:
@@ -153,7 +153,7 @@ class SeqLock(Generic[T]):
     def read_with_seq(self) -> tuple[int, T]:
         """Return a consistent (sequence, value) snapshot pair."""
         if self._native is not None:
-            return self._native.read_with_seq()  # type: ignore[no-any-return]
+            return self._native.read_with_seq()
         spins: int = 0
         max_spins: int = 100000
         while True:
@@ -197,7 +197,7 @@ class SeqLock(Generic[T]):
 
     def read_value(self) -> T:
         if self._native is not None:
-            return self._native.read()  # type: ignore[no-any-return]
+            return self._native.read()
         return self._value
 
     def cas(self, expected_seq: int, expected_value: T, new_value: T) -> bool:

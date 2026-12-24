@@ -276,7 +276,7 @@ class HistoryManager:
         self._access_threshold = access_threshold
         self._psutil_available = False
         try:
-            import psutil  # type: ignore[import-untyped] # noqa: F401
+            import psutil  # noqa: F401
 
             self._psutil_available = True
         except ImportError:
@@ -334,8 +334,8 @@ class HistoryManager:
     def compute_max_history(self, ref_id: int) -> int:
         base = self._default_max
         with self._patterns_lock:
-            accesses = self._access_patterns.get(ref_id, [])
-            if len(accesses) > 10:
+            accesses = self._access_patterns.get(ref_id)
+            if accesses and len(accesses) > 10:
                 elapsed = time.time() - accesses[0]
                 if elapsed > 0:
                     recent_rate = len(accesses) / elapsed
