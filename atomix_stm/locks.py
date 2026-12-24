@@ -1,6 +1,7 @@
 import threading
 import time
 from typing import Any, Generic, Optional, TypeVar
+from ._backend import HAS_NATIVE, NativeSeqLock as _NativeSeqLock
 from .exceptions import TimeoutException
 
 T = TypeVar("T")
@@ -97,16 +98,32 @@ class RWLock:
 
 
 class SeqLock(Generic[T]):
-    """Sequence lock for lock-free optimistic reads."""
+    """
+    Sequence-versioned reference cell supporting concurrent reads and synchronized writes/CAS.
 
-    __slots__ = ("_sequence", "_value", "_write_lock")
+    When the optional Rust native accelerator (`atomix_stm._native`) is available,
+    operations delegate to `NativeSeqLock` backed by hardware `AtomicU64` sequence
+    counters and `parking_lot::RwLock` (safe under Python 3.13t/3.14t No-GIL).
+
+    In pure-Python fallback mode, writes and CAS synchronize via an internal
+    `threading.Lock` and readers perform optimistic double-checked sequence reads.
+    """
+
+    __slots__ = ("_sequence", "_value", "_write_lock", "_native")
 
     def __init__(self, initial_value: T) -> None:
         self._sequence = 0
         self._value = initial_value
         self._write_lock = threading.Lock()
+        self._native: Any = (
+            _NativeSeqLock(initial_value)
+            if (HAS_NATIVE and _NativeSeqLock is not None)
+            else None
+        )
 
     def read(self) -> T:
+        if self._native is not None:
+            return self._native.read()  # type: ignore[no-any-return]
         spins: int = 0
         max_spins: int = 100000
         while True:
@@ -133,24 +150,63 @@ class SeqLock(Generic[T]):
                     f"extreme write contention"
                 )
 
+    def read_with_seq(self) -> tuple[int, T]:
+        """Return a consistent (sequence, value) snapshot pair."""
+        if self._native is not None:
+            return self._native.read_with_seq()  # type: ignore[no-any-return]
+        spins: int = 0
+        max_spins: int = 100000
+        while True:
+            seq1 = self._sequence
+            if seq1 & 1:
+                spins += 1
+                if spins > max_spins:
+                    raise TimeoutException(
+                        f"SeqLock.read_with_seq() exceeded {max_spins} spins"
+                    )
+                time.sleep(min(0.001, 1e-6 * (2 ** min(spins, 10))))
+                continue
+            value = self._value
+            seq2 = self._sequence
+            if seq1 == seq2:
+                return seq1, value
+            spins += 1
+            if spins > max_spins:
+                raise TimeoutException(
+                    f"SeqLock.read_with_seq() exceeded {max_spins} spins"
+                )
+
     def write(self, new_value: T) -> None:
+        if self._native is not None:
+            self._native.write(new_value)
+            return
         with self._write_lock:
             self._sequence += 1
             self._value = new_value
             self._sequence += 1
 
     def get_version(self) -> int:
+        if self._native is not None:
+            return int(self._native.get_version())
         return self._sequence
 
     def read_seq(self) -> int:
+        if self._native is not None:
+            return int(self._native.read_seq())
         return self._sequence
 
     def read_value(self) -> T:
+        if self._native is not None:
+            return self._native.read()  # type: ignore[no-any-return]
         return self._value
 
     def cas(self, expected_seq: int, expected_value: T, new_value: T) -> bool:
+        if self._native is not None:
+            return bool(self._native.cas(expected_seq, expected_value, new_value))
         with self._write_lock:
-            if self._sequence == expected_seq and self._value == expected_value:
+            if self._sequence == expected_seq and (
+                self._value is expected_value or self._value == expected_value
+            ):
                 self._sequence += 1
                 self._value = new_value
                 self._sequence += 1
@@ -158,6 +214,8 @@ class SeqLock(Generic[T]):
             return False
 
     def cas_value(self, expected_value: T, new_value: T) -> bool:
+        if self._native is not None:
+            return bool(self._native.cas_value(expected_value, new_value))
         with self._write_lock:
             if self._value is expected_value or self._value == expected_value:
                 self._sequence += 1

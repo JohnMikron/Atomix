@@ -1,11 +1,12 @@
-"""Compatibility shim for Atomix v4.4.0.
+"""Compatibility shim for Atomix v5.0.0.
 
-Exposes the primary STM types, functions, exception classes, and utility managers
-from the modular package layout to preserve backward compatibility for legacy tests.
+Exposes the primary STM types, functions, exception classes, utility managers,
+and v5.0 free-threading/asyncio primitives to preserve 100% backward compatibility.
 Writes serialize on a single coordinator lock (commit_lock) during commit or execute
 concurrently via fine-grained TL2 ordered locking.
 """
 
+from ._backend import HAS_NATIVE, BACKEND_NAME, get_backend_info
 from .exceptions import (
     STMException,
     RetryException,
@@ -42,6 +43,20 @@ from .persistent import (
     TransientHashMap,
 )
 from .primitives import STMQueue, STMAgent, STMVar, STMPromise, STMChannel
+from .concurrent import (
+    AtomicInt,
+    AtomicCounter,
+    AtomicBool,
+    ConcurrentDict,
+    ThreadSafeLRUCache,
+    REMOVE,
+)
+from .async_stm import (
+    async_dosync,
+    async_atomically,
+    AsyncSTMPromise,
+    AsyncSTMChannel,
+)
 from .api import (
     transaction,
     dosync,
@@ -50,6 +65,7 @@ from .api import (
     ensure,
     retry,
     io,
+    on_commit,
     get_stm_stats,
     dump_stm_stats,
     reset_stm,
@@ -62,9 +78,12 @@ from .api import (
     savepoint,
 )
 
-__version__ = "4.4.0"
+__version__ = "5.0.0"
 
 __all__ = [
+    "HAS_NATIVE",
+    "BACKEND_NAME",
+    "get_backend_info",
     # Core types
     "Ref",
     "Atom",
@@ -88,6 +107,18 @@ __all__ = [
     "STMVar",
     "STMPromise",
     "STMChannel",
+    # Drop-in No-GIL Primitives
+    "AtomicInt",
+    "AtomicCounter",
+    "AtomicBool",
+    "ConcurrentDict",
+    "ThreadSafeLRUCache",
+    "REMOVE",
+    # asyncio Bridge
+    "async_dosync",
+    "async_atomically",
+    "AsyncSTMPromise",
+    "AsyncSTMChannel",
     # Persistent structures & transients
     "PersistentVector",
     "PersistentHashMap",
@@ -99,6 +130,7 @@ __all__ = [
     "ensure",
     "commute",
     "io",
+    "on_commit",
     # History
     "get_history",
     "get_snapshot_at",

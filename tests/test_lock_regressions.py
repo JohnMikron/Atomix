@@ -133,10 +133,12 @@ class TestSeqLockPublicAPI(unittest.TestCase):
         self.assertEqual(val, 42)
 
     def test_atom_swap_uses_public_api(self):
-        """Atom.swap() source should use read_seq/read_value, not _sequence/_value."""
+        """Atom.swap() source should use public SeqLock API, not _sequence/_value."""
         source = inspect.getsource(Atom.swap)
-        self.assertIn("read_seq()", source)
-        self.assertIn("read_value()", source)
+        self.assertTrue(
+            "read_with_seq()" in source
+            or ("read_seq()" in source and "read_value()" in source)
+        )
         self.assertNotIn("._sequence", source)
         self.assertNotIn("._value", source)
 
@@ -184,17 +186,17 @@ class TestVersionConsistency(unittest.TestCase):
     """Version should be current across all files."""
 
     def test_version_is_current(self):
-        self.assertEqual(__version__, "4.4.0")
+        self.assertEqual(__version__, "5.0.0")
 
     def test_init_version(self):
         import atomix_stm
 
-        self.assertEqual(atomix_stm.__version__, "4.4.0")
+        self.assertEqual(atomix_stm.__version__, "5.0.0")
 
     def test_docstring_version(self):
         import atomix_stm.core as core_module
 
-        self.assertIn("4.4.0", core_module.__doc__)
+        self.assertIn("5.0.0", core_module.__doc__)
 
 
 if __name__ == "__main__":

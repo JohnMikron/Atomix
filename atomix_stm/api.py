@@ -17,12 +17,18 @@ from typing import (
 from contextlib import contextmanager
 from pathlib import Path
 
-from .versioning import VersionStamp, _get_current_transaction, _set_current_transaction
+from .versioning import (
+    TransactionState,
+    VersionStamp,
+    _get_current_transaction,
+    _set_current_transaction,
+)
 from .exceptions import (
     STMException,
     RetryException,
     ConflictException,
     CommitException,
+    HistoryExpiredException,
 )
 from .coordinator import TransactionCoordinator, logger, PY_VERSION, NO_GIL_ENABLED
 from .transaction import Transaction, SavepointContext
@@ -75,11 +81,23 @@ def dosync(
                         with tx:
                             result = func(*args, **kwargs)
                         return result
-                    except (RetryException, ConflictException) as e:
+                    except (
+                        RetryException,
+                        ConflictException,
+                        HistoryExpiredException,
+                    ) as e:
+                        # Never retry if the transaction already durably committed
+                        # (e.g. a post-commit hook raised Conflict/RetryException).
+                        if tx.state == TransactionState.COMMITTED:
+                            raise
                         retry_count += 1
                         if retry_count > max_retries:
-                            raise CommitException("Max retries exceeded")
-                        refs = set(tx._read_log.keys()) | set(tx._write_log.keys())
+                            raise CommitException("Max retries exceeded") from e
+                        refs = (
+                            set(tx._read_log.keys())
+                            | set(tx._write_log.keys())
+                            | set(tx._commutes.keys())
+                        )
                         if isinstance(e, ConflictException):
                             refs |= e.conflicting_refs
                         backoff = coordinator.contention.get_backoff_for_retry(
@@ -173,16 +191,53 @@ def retry() -> None:
     tx._retry()
 
 
-def io(func: Callable[..., R]) -> Callable[..., R]:
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> R:
-        tx = _get_current_transaction()
-        if tx is not None:
+def on_commit(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """
+    Schedule a side-effect callback to execute ONLY after the enclosing STM
+    transaction successfully commits. If called outside a transaction, executes
+    immediately and returns its result.
+    """
+    tx = _get_current_transaction()
+    if tx is not None:
+
+        def _deferred() -> Any:
+            old_tx = _get_current_transaction()
             _set_current_transaction(None)
             try:
                 return func(*args, **kwargs)
             finally:
-                _set_current_transaction(tx)
+                _set_current_transaction(old_tx)
+
+        tx.add_post_commit_hook(_deferred)
+        return None
+    return func(*args, **kwargs)
+
+
+def io(func: Callable[..., R]) -> Callable[..., Optional[R]]:
+    """
+    Decorator for side-effecting I/O functions used inside STM transactions.
+
+    When invoked inside an active transaction, execution is deferred until the
+    transaction commits (preventing duplicate side effects on retry or abort,
+    and respecting savepoint rollbacks). When invoked outside a transaction,
+    executes immediately and returns the function's result.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Optional[R]:
+        tx = _get_current_transaction()
+        if tx is not None:
+
+            def _deferred() -> R:
+                old_tx = _get_current_transaction()
+                _set_current_transaction(None)
+                try:
+                    return func(*args, **kwargs)
+                finally:
+                    _set_current_transaction(old_tx)
+
+            tx.add_post_commit_hook(_deferred)
+            return None
         return func(*args, **kwargs)
 
     return wrapper

@@ -1,3 +1,10 @@
+from ._backend import (
+    HAS_NATIVE,
+    BACKEND_NAME,
+    get_backend_info,
+    NativePersistentHashMap,
+    NativeTransientHashMap,
+)
 from .exceptions import (
     STMException,
     RetryException,
@@ -26,6 +33,7 @@ from .api import (
     ensure,
     retry,
     io,
+    on_commit,
     get_stm_stats,
     dump_stm_stats,
     reset_stm,
@@ -53,12 +61,43 @@ from .coordinator import (
     HistoryManager,
     STMReaper,
 )
+from .concurrent import (
+    AtomicInt,
+    AtomicCounter,
+    AtomicBool,
+    ConcurrentDict,
+    ThreadSafeLRUCache,
+    REMOVE,
+)
+from .async_stm import (
+    async_dosync,
+    async_atomically,
+    AsyncSTMPromise,
+    AsyncSTMChannel,
+)
 
-__version__ = "4.4.0"
+# Optional accelerated HAMT aliases (use Rust NativePersistentHashMap when available)
+FastPersistentHashMap = (
+    NativePersistentHashMap
+    if (HAS_NATIVE and NativePersistentHashMap is not None)
+    else PersistentHashMap
+)
+FastTransientHashMap = (
+    NativeTransientHashMap
+    if (HAS_NATIVE and NativeTransientHashMap is not None)
+    else TransientHashMap
+)
+
+__version__ = "5.0.0"
 __author__ = "John Mikron"
 __license__ = "MIT"
 
 __all__ = [
+    # Backend introspection
+    "HAS_NATIVE",
+    "BACKEND_NAME",
+    "get_backend_info",
+    # Core STM factories & primitives
     "ref",
     "atom",
     "promise",
@@ -94,6 +133,7 @@ __all__ = [
     "ensure",
     "retry",
     "io",
+    "on_commit",
     "get_stm_stats",
     "dump_stm_stats",
     "reset_stm",
@@ -108,6 +148,8 @@ __all__ = [
     "PersistentHashMap",
     "TransientVector",
     "TransientHashMap",
+    "FastPersistentHashMap",
+    "FastTransientHashMap",
     "STMQueue",
     "STMAgent",
     "STMVar",
@@ -117,4 +159,16 @@ __all__ = [
     "ContentionManager",
     "HistoryManager",
     "STMReaper",
+    # v5.0 Drop-in Free-Threading primitives
+    "AtomicInt",
+    "AtomicCounter",
+    "AtomicBool",
+    "ConcurrentDict",
+    "ThreadSafeLRUCache",
+    "REMOVE",
+    # v5.0 asyncio bridge
+    "async_dosync",
+    "async_atomically",
+    "AsyncSTMPromise",
+    "AsyncSTMChannel",
 ]

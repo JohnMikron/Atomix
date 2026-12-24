@@ -35,11 +35,13 @@ class Ref(Generic[T]):
     """Transactional reference containing shared state."""
 
     __slots__ = (
+        "__weakref__",
         "_identity",
         "_value",
         "_version",
         "_history",
         "_lock",
+        "_commit_lock_owner",
         "_coordinator",
         "_validators",
         "_watchers",
@@ -55,7 +57,7 @@ class Ref(Generic[T]):
     def __init__(
         self,
         value: T,
-        min_history: int = 0,
+        min_history: int = 1,
         max_history: int = 100,
         validator: Optional[Callable[[T], bool]] = None,
         name: Optional[str] = None,
@@ -70,6 +72,7 @@ class Ref(Generic[T]):
         self._min_history = min_history
         self._max_history = max_history
         self._lock = threading.RLock()
+        self._commit_lock_owner: int = 0
         self._seqlock = SeqLock(value)
         self._validators: List[Callable[[T], bool]] = []
         if validator:
@@ -92,6 +95,26 @@ class Ref(Generic[T]):
         with self._lock:
             return self._version
 
+    def _validate_read_version(
+        self, expected_version: VersionStamp, tx_id: int
+    ) -> bool:
+        """
+        Non-blocking TL2 read-set validation.
+
+        Returns False immediately if another transaction holds the commit lock
+        on this Ref or if its version changed, eliminating AB-BA deadlocks during
+        concurrent commits with crossed read/write sets.
+        """
+        owner1 = self._commit_lock_owner
+        if owner1 != 0 and owner1 != tx_id:
+            return False
+        if self._version != expected_version:
+            return False
+        owner2 = self._commit_lock_owner
+        if owner2 != 0 and owner2 != tx_id:
+            return False
+        return True
+
     def _read_raw(self) -> T:
         with self._lock:
             return self._value
@@ -111,25 +134,39 @@ class Ref(Generic[T]):
     def _commit_value(self, value: T, version: VersionStamp) -> Callable[[], None]:
         with self._lock:
             old_value = self._value
-            if self._min_history > 0 or len(self._history) > 0:
+            if self._max_history > 0:
                 self._history.append((self._version, self._value))
             self._value = value
             self._version = version
             self._access_time = time.time()
-            self._trim_history_unlocked(0)
-        self._seqlock.write(value)
+            retention_bound = self._coordinator.history.get_retention_bound()
+            self._trim_history_unlocked(retention_bound)
+            self._seqlock.write(value)
         return lambda: self._notify_watchers(old_value, value)
 
     def _trim_history_unlocked(self, retention_logical_time: int) -> None:
-        if len(self._history) <= 1:
+        if self._max_history <= 0:
+            self._history.clear()
+            return
+        hist_len = len(self._history)
+        if hist_len <= self._min_history:
+            return
+        # Cap strictly at _max_history first
+        if hist_len > self._max_history:
+            self._history = self._history[-self._max_history :]
+            hist_len = len(self._history)
+        if retention_logical_time <= 0:
             return
         base_idx = 0
-        for i in range(len(self._history) - 1, -1, -1):
+        for i in range(hist_len - 1, -1, -1):
             if self._history[i][0].logical_time <= retention_logical_time:
                 base_idx = i
                 break
-        start_idx = max(base_idx, len(self._history) - self._max_history)
-        self._history = self._history[start_idx:]
+        # Never trim below _min_history entries
+        max_trim_idx = max(0, hist_len - self._min_history)
+        start_idx = min(base_idx, max_trim_idx)
+        if start_idx > 0:
+            self._history = self._history[start_idx:]
 
     def _trim_history(self, retention_logical_time: int) -> None:
         with self._lock:
@@ -181,8 +218,13 @@ class Ref(Generic[T]):
 
     def reset(self, value: T) -> T:
         self._validate(value)
-        version = self._coordinator.create_version_stamp(0)
-        notif_fn = self._commit_value(value, version)
+        with self._lock:
+            self._commit_lock_owner = -1
+            try:
+                version = self._coordinator.create_version_stamp(0)
+                notif_fn = self._commit_value(value, version)
+            finally:
+                self._commit_lock_owner = 0
         notif_fn()
         return value
 
@@ -254,7 +296,7 @@ class Ref(Generic[T]):
 
 
 class Atom(Generic[T]):
-    """Lock-free atomic reference wrapper powered by SeqLock."""
+    """Atomic reference wrapper powered by SeqLock (or Rust NativeSeqLock)."""
 
     __slots__ = (
         "_seqlock",
@@ -287,16 +329,10 @@ class Atom(Generic[T]):
         self._notify_watchers(old_value, new_value)
         return new_value
 
-    def swap(self, fn: Callable[[T], T], *args: Any, **kwargs: Any) -> T:
+    def swap(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         retries = 0
         while True:
-            expected_seq = self._seqlock.read_seq()
-            if expected_seq & 1:
-                retries += 1
-                time.sleep(min(0.001, 1e-6 * (2 ** min(retries, 10))))
-                continue
-
-            old_value = self._seqlock.read_value()
+            expected_seq, old_value = self._seqlock.read_with_seq()
             new_value = fn(old_value, *args, **kwargs)
             if self._validator and not self._validator(new_value):
                 raise ValidationException("Atom validation failed")

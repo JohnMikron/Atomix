@@ -1,54 +1,27 @@
-# Concurrency Models: Why STM?
+# Concurrency Models: Choosing the Right Tool in Atomix v5.0
 
-Choosing the right concurrency model for your Python application is critical. This guide compares **Atomix STM** with common alternatives: **Locks**, **Asyncio**, and the **Actor Model**.
+Choosing the right concurrency primitive for your Python 3.13t / 3.14t application depends on the workload. Atomix v5.0 provides **both** high-throughput drop-in primitives (`ConcurrentDict`, `AtomicCounter`, `ThreadSafeLRUCache`) **and** composable STM (`Ref`, `dosync`) plus an `asyncio` bridge.
 
-## 1. STM vs. Locks (threading.Lock)
+## 1. STM vs. Locks (`threading.Lock`) vs. Drop-In Primitives
 
-Locks are the default tool for multi-threaded Python, but they suffer from significant scalability and usability issues.
+| Feature | `threading.Lock` | Atomix Drop-Ins (`ConcurrentDict` / `AtomicCounter`) | Atomix STM (`Ref` + `dosync`) |
+| :--- | :--- | :--- | :--- |
+| **Philosophy** | Pessimistic ("nobody enters until I finish") | Sharded / hardware-atomic lock-minimal primitives | Optimistic MVCC + deadlock-free TL2 commits |
+| **Deadlocks** | High risk on multi-object lock ordering | **None** (single-key/scalar operations) | **None** (canonical lock order + non-blocking read validation) |
+| **Multi-Object Composability** | Manual & error-prone | Single-object atomic ops | **Native** (arbitrary multi-`Ref` transactions & savepoints) |
+| **Raw Single-Counter Speed** | Very fast (C-level) | **2.26M+ ops/s** (Rust `AtomicI64`, 15x faster than Lock under 8T No-GIL) | Slower (STM bookkeeping overhead — do not use STM for a single counter) |
+| **Best For** | Simple, isolated critical sections | Shared dicts, counters, caches under `3.13t`/`3.14t` | Multi-object invariants (transfers, consistent multi-key snapshots, rollback/savepoints) |
 
-| Feature | Locks (Pessimistic) | Atomix STM (Optimistic) |
-| :--- | :--- | :--- |
-| **Philosophy** | "Nobody enter until I'm done." | "Try change, retry if conflict." |
-| **Deadlocks** | High risk (lock ordering issues). | **Impossible**. |
-| **Composability** | Impossible (locks leak abstraction). | **Native** (transactions compose). |
-| **Throughput** | Lower (blocking threads). | **Higher** (especially on No-GIL). |
-| **Ease of Use** | Error-prone (forgetting 1 lock). | Intent-based (wrap in transaction). |
+## 2. STM + `asyncio` (Not "vs.")
 
-**Scenario**: Transferring money between accounts. With locks, you must ensure you always lock Account A and Account B in a fixed order (e.g., by ID) to avoid deadlocks. With Atomix, you just wrap the logic in `dosync()`.
-
-## 2. STM vs. Asyncio
-
-Asyncio is great for I/O-bound tasks but doesn't solve data race issues for shared state in high-concurrency environments, especially with the introduction of Free-Threading (No-GIL).
-
-| Feature | Asyncio | Atomix STM |
-| :--- | :--- | :--- |
-| **Parallelism** | Single-threaded (event loop). | **True Multi-threading** (No-GIL). |
-| **State Protection** | Cooperative (yield points). | Transactional (Atoms). |
-| **CPU-Bound**| Blocks the event loop. | Scales across cores. |
-| **Complexity** | "Colored functions" (async/await). | Standard Python functions. |
-
-**When to use which?**
-- Use **Asyncio** for massive numbers of network connections where most time is spent waiting.
-- Use **Atomix STM** for CPU-intensive shared-state coordination and high-frequency data updates.
+In modern Python web apps (FastAPI, Starlette, aiohttp), `asyncio` handles I/O concurrency while worker threads under `3.13t`/`3.14t` handle CPU work and shared state. Atomix v5.0 bridges both via `async_dosync`, `@async_atomically(offload=True)`, `AsyncSTMChannel`, and `AsyncSTMPromise` (using `contextvars.ContextVar` and `loop.call_soon_threadsafe` so the event loop is never blocked).
 
 ## 3. STM vs. Actor Model (e.g., Ray, Pykka)
 
-Actors encapsulate state and communicate via message passing.
-
-| Feature | Actor Model | Atomix STM |
+| Feature | Actor Model | Atomix v5.0 |
 | :--- | :--- | :--- |
-| **Data Locality** | State is private to actor. | State is shared (Atoms). |
-| **Overhead** | High (message serialization). | **Extremely Low** (memory pointers). |
-| **Consistency** | Eventual / Message-order. | **Strictly Atomic**. |
-| **Complexity** | Distributed system mindset. | Shared memory mindset. |
+| **Data Locality** | State is private to each actor | Shared in-memory state (sharded or transactional) |
+| **Multi-Machine Scaling** | Native (distributed message passing) | Single-process, multi-core shared memory |
+| **Multi-Object Atomicity** | Eventual / saga-based | **Strict in-memory atomicity** (all-or-nothing rollback) |
 
-**Conclusion**: Actors are better for distributed systems. Atomix STM is superior for high-performance, single-machine shared state management where low latency is critical.
-
----
-
-## The Verdict
-
-**Atomix STM** is the "sweet spot" for modern Python 3.13+ development:
-- It provides the **strict consistency** of locks without the deadlocks.
-- It provides the **parallelism** of No-GIL without the complexity of raw memory management.
-- It provides the **composability** that makes building complex systems manageable.
+**Conclusion**: Use Actors/queues for distributed systems, Atomix drop-in primitives (`ConcurrentDict`, `AtomicCounter`, `ThreadSafeLRUCache`) for fast single-structure No-GIL concurrency, and Atomix STM (`Ref` + `dosync`) when you need deadlock-free multi-object invariants with rollback and savepoints.

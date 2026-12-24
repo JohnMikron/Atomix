@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.0.0] - 2026-12-24
+
+### Added
+- **Optional Native Rust Accelerator (`atomix_stm._native`)**: PyO3 + maturin extension built with `#[pymodule(gil_used = false)]` for Python 3.13t/3.14t free-threading (`NativeClock`, `NativeTxIdGenerator`, `NativeAtomicInt`, `NativeAtomicBool`, `NativeSeqLock`, `NativeConcurrentDict`, `NativePersistentHashMap`, `NativeTransientHashMap`) with automatic pure-Python fallback (`atomix_stm/_backend.py`, `get_backend_info()`, `ATOMIX_DISABLE_NATIVE=1`).
+- **Drop-In Free-Threading Primitives (`atomix_stm/concurrent.py`)**: Added `ConcurrentDict` (64-way sharded `MutableMapping` with snapshot iteration, `put_if_absent`, `get_or_insert`, `compare_and_swap`, `compute` + `REMOVE` sentinel, `update_atomic`), `AtomicInt`, `AtomicCounter`, `AtomicBool`, and `ThreadSafeLRUCache` (sharded LRU with optional TTL and atomic telemetry).
+- **Native `asyncio` Bridge (`atomix_stm/async_stm.py`)**: Added `async_dosync`, `@async_atomically` (with optional worker-thread `offload=True`), `AsyncSTMPromise`, and `AsyncSTMChannel` using `loop.call_soon_threadsafe` with zero polling and zero lost wakeups.
+- **Post-Commit Hook API**: Added `on_commit(fn, *args, **kwargs)` for safe deferred side effects that respect retries, aborts, and `savepoint()` rollbacks.
+- **Honest Free-Threading Benchmark Suite**: Added `benchmarks/bench_nogil.py` with multi-account transfers, 90/10 MVCC config reads, `ConcurrentDict` vs locked `dict`, `AtomicCounter`, persistent collections scaling, and `--compare-backends`.
+- **Dual-Mode CI & Wheel Matrix**: Added `.github/workflows/ci-wheels.yml` testing Pure Python and compiled Rust wheels across `3.13`, `3.13t`, `3.14`, `3.14t` plus a `py3-none-any` pure-Python fallback wheel.
+- **Expanded Verification Suite**: Added `tests/test_audit_fixes.py` and `tests/test_v5_concurrency_stress.py` (167 total tests passing).
+
+### Changed
+- **Breaking Semantic Improvement (`@io`)**: `@io`-decorated functions called inside an active STM transaction now defer execution until **after** the transaction durably commits (returning `None` inside the transaction) instead of executing immediately during speculative attempts, eliminating duplicate side effects on retries or aborts.
+- **Sharded Coordinator & Lock-Free Hot Paths**: Sharded active transactions and MVCC snapshots across 64 buckets with lock-free $O(1)$ `get_retention_bound()`, moved telemetry counters and latency ring buffers to lock-free thread-local storage, and added a lock-free read-only transaction commit fast path.
+- **ContextVar Transaction Context**: Switched active transaction tracking in `versioning.py` from `threading.local()` to `contextvars.ContextVar` to isolate both OS threads and concurrent `asyncio.Task`s.
+- **True 32-Way Trie & $O(1)$ Transients**: Rewrote `PersistentVector` / `TransientVector` as a 32-way bit-partitioned trie with tail buffer and `TransientHashMap` with path-owned HAMT copy-on-write ($O(1)$ `as_transient()` / `persistent()`).
+- **$O(1)$ Persistent `STMQueue`**: Replaced $O(N)$ list slicing in `STMQueue` with an Okasaki two-stack `_PersistentQueue`.
+
+### Fixed
+- **CRITICAL AB-BA Deadlock in TL2 Fine-Grained Commit**: Replaced lock-acquiring read-set validation with non-blocking `_validate_read_version` + `_commit_lock_owner`, preventing deadlocks on crossed read/write sets and eliminating write skew.
+- **MVCC Default History Bug**: Enabled MVCC history recording by default (`min_history=1`, recording whenever `max_history > 0`), respected `get_retention_bound()` in `_trim_history_unlocked`, and explicitly handled `HistoryExpiredException` in `dosync()`.
+- **Memory Leaks**: Switched `TransactionCoordinator._refs` to `weakref.WeakValueDictionary` (with `__weakref__` on `Ref`), cleaned up `_access_patterns`/`_contention_scores` on unregister, and unregistered old `STMReaper` `atexit` hooks in `reset()`.
+- **`Ref._commit_value` SeqLock Race & `Ref.reset` MVCC Ordering**: Moved `_seqlock.write(value)` inside `Ref._lock` and minted version stamps inside `Ref._lock` in `reset()`.
+- **WeakRef GC Race During Active Transactions**: Transactions now retain strong references to touched `Ref`s until commit completes.
+- **Post-Commit Hook Exception Handling**: Moved watcher and post-commit hook execution outside the commit `try/except` so hook errors never corrupt a `COMMITTED` transaction to `ABORTED` or trigger illegal retries.
+- **Truly Transactional `STMPromise` & `STMQueue`/`STMChannel`**: Backed `STMPromise` with `Ref` + post-commit notification and fixed the lost-wakeup race in `STMQueue.get()`.
+- **Stats & README Alignment**: Added `commits`, `avg_latency_ms`, `p50_latency_ms`, `p99_latency_ms`, and `native_backend` keys to `get_stm_stats()`.
+
 ## [4.4.0] - 2026-09-08
 
 ### Added

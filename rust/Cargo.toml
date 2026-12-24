@@ -1,0 +1,21 @@
+[package]
+name = "atomix-stm-native"
+version = "5.0.0"
+edition = "2021"
+license = "MIT"
+description = "Optional native Rust accelerator for Atomix STM (Python 3.13+/3.14+ Free-Threading)"
+repository = "https://github.com/JohnMikron/Atomix"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.28", features = ["extension-module"] }
+parking_lot = "0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

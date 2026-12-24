@@ -1,11 +1,23 @@
 import logging
 import threading
 import time
-from typing import Any, Callable, ClassVar, Generic, List, Optional, TypeVar, cast
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Generic,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+    cast,
+)
 
-from .api import atomically
+from .api import atomically, on_commit
 from .exceptions import QueueClosedException, TimeoutException
 from .ref import Atom, Ref
+from .versioning import _get_current_transaction
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -14,12 +26,119 @@ _QUEUE_CLOSED = object()
 _QUEUE_RETRY = object()
 
 
+class _Cons(Generic[T]):
+    """Immutable singly-linked node for persistent two-stack queues."""
+
+    __slots__ = ("head", "tail")
+
+    def __init__(self, head: T, tail: Optional["_Cons[T]"]) -> None:
+        self.head = head
+        self.tail = tail
+
+
+class _PersistentQueue(Generic[T]):
+    """
+    Immutable Okasaki two-stack persistent FIFO queue.
+
+    - enqueue(): O(1) worst-case (single _Cons allocation, zero copying)
+    - dequeue(): O(1) amortized (front pop, or single reversal of rear)
+    - peek():    O(1) worst-case (head cached on front or _first_rear)
+    - len():     O(1) worst-case
+    """
+
+    __slots__ = ("_front", "_rear", "_length", "_first_rear")
+
+    def __init__(
+        self,
+        front: Optional[_Cons[T]] = None,
+        rear: Optional[_Cons[T]] = None,
+        length: int = 0,
+        first_rear: Optional[T] = None,
+    ) -> None:
+        self._front = front
+        self._rear = rear
+        self._length = length
+        self._first_rear = first_rear
+
+    def enqueue(self, item: T) -> "_PersistentQueue[T]":
+        if self._front is None and self._rear is None:
+            return _PersistentQueue(_Cons(item, None), None, 1, None)
+        first_rear = item if self._rear is None else self._first_rear
+        return _PersistentQueue(
+            self._front,
+            _Cons(item, self._rear),
+            self._length + 1,
+            first_rear,
+        )
+
+    def dequeue(self) -> Tuple[T, "_PersistentQueue[T]"]:
+        if self._length == 0:
+            raise IndexError("Dequeue from empty persistent queue")
+        if self._front is not None:
+            item = self._front.head
+            next_front = self._front.tail
+            if next_front is not None:
+                return item, _PersistentQueue(
+                    next_front, self._rear, self._length - 1, self._first_rear
+                )
+            # Promote reversed rear to front
+            new_front: Optional[_Cons[T]] = None
+            node = self._rear
+            while node is not None:
+                new_front = _Cons(node.head, new_front)
+                node = node.tail
+            return item, _PersistentQueue(new_front, None, self._length - 1, None)
+
+        # Fallback if front is None while rear is non-empty
+        new_front = None
+        node = self._rear
+        while node is not None:
+            new_front = _Cons(node.head, new_front)
+            node = node.tail
+        assert new_front is not None
+        return new_front.head, _PersistentQueue(
+            new_front.tail, None, self._length - 1, None
+        )
+
+    def peek(self) -> Optional[T]:
+        if self._length == 0:
+            return None
+        if self._front is not None:
+            return self._front.head
+        return self._first_rear
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __bool__(self) -> bool:
+        return self._length > 0
+
+    def __iter__(self) -> Iterator[T]:
+        node = self._front
+        while node is not None:
+            yield node.head
+            node = node.tail
+        if self._rear is not None:
+            buf: List[T] = []
+            node = self._rear
+            while node is not None:
+                buf.append(node.head)
+                node = node.tail
+            for item in reversed(buf):
+                yield item
+
+
 class STMQueue(Generic[T]):
-    """Transactional queue with blocking semantics."""
+    """
+    Transactional O(1) persistent FIFO queue with blocking semantics and
+    lost-wakeup-free condition synchronization.
+    """
 
     def __init__(self, maxsize: int = 0, name: Optional[str] = None) -> None:
         self._maxsize = maxsize
-        self._items: Ref[List[T]] = Ref([], name=name or "queue_items")
+        self._items: Ref[_PersistentQueue[T]] = Ref(
+            _PersistentQueue(), name=name or "queue_items"
+        )
         self._closed = Atom(False)
         self._cond = threading.Condition()
 
@@ -27,7 +146,22 @@ class STMQueue(Generic[T]):
         if self._closed.deref():
             return False
 
-        deadline = time.time() + timeout if timeout is not None else None
+        # When invoked inside an active transaction, participate transactionally
+        # and defer condition notification until commit succeeds.
+        if _get_current_transaction() is not None:
+            q = self._items.deref()
+            if self._maxsize > 0 and len(q) >= self._maxsize:
+                return False
+            self._items.set(q.enqueue(item))
+
+            def _notify() -> None:
+                with self._cond:
+                    self._cond.notify_all()
+
+            on_commit(_notify)
+            return True
+
+        deadline = time.monotonic() + timeout if timeout is not None else None
 
         while True:
             if self._maxsize > 0:
@@ -36,7 +170,7 @@ class STMQueue(Generic[T]):
                         if self._closed.deref():
                             return False
                         if deadline is not None:
-                            rem = deadline - time.time()
+                            rem = deadline - time.monotonic()
                             if rem <= 0:
                                 return False
                             self._cond.wait(timeout=rem)
@@ -47,10 +181,10 @@ class STMQueue(Generic[T]):
             def _do_put() -> Any:
                 if self._closed.deref():
                     return False
-                items = self._items.deref()
-                if self._maxsize > 0 and len(items) >= self._maxsize:
+                q = self._items.deref()
+                if self._maxsize > 0 and len(q) >= self._maxsize:
                     return _QUEUE_RETRY
-                self._items.set(items + [item])
+                self._items.set(q.enqueue(item))
                 return True
 
             result = _do_put()
@@ -62,22 +196,37 @@ class STMQueue(Generic[T]):
                 return False
 
     def get(self, timeout: Optional[float] = None) -> Optional[T]:
-        deadline = time.time() + timeout if timeout is not None else None
+        # When invoked inside an active transaction, participate transactionally
+        # and defer condition notification until commit succeeds.
+        if _get_current_transaction() is not None:
+            q = self._items.deref()
+            if not q:
+                if self._closed.deref():
+                    raise QueueClosedException("Queue is closed and empty")
+                raise TimeoutException("STMQueue is empty inside active transaction")
+            item, next_q = q.dequeue()
+            self._items.set(next_q)
+
+            def _notify() -> None:
+                with self._cond:
+                    self._cond.notify_all()
+
+            on_commit(_notify)
+            return item
+
+        deadline = time.monotonic() + timeout if timeout is not None else None
 
         while True:
 
             @atomically
             def _do_get() -> Any:
-                items = self._items.deref()
-                if not items:
+                q = self._items.deref()
+                if not q:
                     if self._closed.deref():
                         return _QUEUE_CLOSED
-                    if deadline is not None and time.time() >= deadline:
-                        return _QUEUE_RETRY
                     return _QUEUE_RETRY
-
-                item = items[0]
-                self._items.set(items[1:])
+                item, next_q = q.dequeue()
+                self._items.set(next_q)
                 return item
 
             result = _do_get()
@@ -89,14 +238,18 @@ class STMQueue(Generic[T]):
                 return cast(Optional[T], result)
 
             if deadline is not None:
-                remaining = deadline - time.time()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutException(f"STMQueue.get() timed out after {timeout}s")
                 wait_time: Optional[float] = remaining
             else:
                 wait_time = None
 
+            # Re-check predicate INSIDE self._cond to eliminate lost wakeups
+            # between _do_get() returning _QUEUE_RETRY and wait().
             with self._cond:
+                if len(self._items.deref()) > 0 or self._closed.deref():
+                    continue
                 self._cond.wait(timeout=wait_time)
 
     def peek(self) -> Optional[T]:
@@ -104,8 +257,7 @@ class STMQueue(Generic[T]):
 
         @atomically
         def _do() -> None:
-            items = self._items.deref()
-            result[0] = items[0] if items else None
+            result[0] = self._items.deref().peek()
 
         _do()
         return result[0]
@@ -210,10 +362,10 @@ class STMAgent(Generic[T]):
             return errs
 
     def await_value(self, timeout: float = 10.0) -> T:
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         with self._pending_count_lock:
             while self._pending_count > 0:
-                remaining = deadline - time.time()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 self._pending.wait(timeout=remaining)
@@ -258,57 +410,86 @@ class STMVar(Generic[T]):
 
 class STMPromise(Generic[T]):
     """
-    Transactional promise providing write-once atomic resolution.
+    Truly transactional promise providing write-once atomic resolution.
 
-    Can be safely delivered from inside or outside an STM transaction.
-    Consumers can wait with timeout or poll realization state.
+    Backed by an STM Ref so delivering inside an enclosing transaction rolls back
+    cleanly if the transaction aborts or rolls back to a savepoint. Waiters are
+    notified strictly after commit via post-commit hooks.
     """
 
-    __slots__ = ("_value", "_realized", "_lock", "_cond", "_name")
+    __slots__ = ("_state", "_lock", "_cond", "_name")
 
     def __init__(self, name: Optional[str] = None) -> None:
-        self._value: Optional[T] = None
-        self._realized = False
+        self._state: Ref[tuple[bool, Optional[T]]] = Ref(
+            (False, None), name=name or "promise_state"
+        )
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._name = name
+
+    def _notify_waiters(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
 
     def deliver(self, value: T) -> bool:
         """
         Deliver a value to the promise. Returns True if this call realized
         the promise, or False if the promise was already delivered.
         """
-        with self._lock:
-            if self._realized:
+        if _get_current_transaction() is not None:
+            realized, _ = self._state.deref()
+            if realized:
                 return False
-            self._value = value
-            self._realized = True
-            self._cond.notify_all()
+            self._state.set((True, value))
+            on_commit(self._notify_waiters)
             return True
+
+        @atomically
+        def _do_deliver() -> bool:
+            realized, _ = self._state.deref()
+            if realized:
+                return False
+            self._state.set((True, value))
+            on_commit(self._notify_waiters)
+            return True
+
+        return _do_deliver()
 
     def deref(self, timeout: Optional[float] = None) -> T:
         """
         Retrieve the delivered value. Blocks until delivery or timeout.
         Raises TimeoutException if timeout expires.
         """
-        with self._lock:
-            if not self._realized:
-                if not self._cond.wait(timeout=timeout):
-                    raise TimeoutException(
-                        f"STMPromise {self._name or ''} deref timed out after {timeout}s"
-                    )
-            return cast(T, self._value)
+        realized, val = self._state.deref()
+        if realized:
+            return cast(T, val)
+
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        with self._cond:
+            while True:
+                realized, val = self._state.deref()
+                if realized:
+                    return cast(T, val)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutException(
+                            f"STMPromise {self._name or ''} deref timed out after {timeout}s"
+                        )
+                    self._cond.wait(timeout=remaining)
+                else:
+                    self._cond.wait()
 
     def is_realized(self) -> bool:
         """Return whether this promise has been fulfilled."""
-        with self._lock:
-            return self._realized
+        realized, _ = self._state.deref()
+        return realized
 
     @property
     def value(self) -> Optional[T]:
         """Non-blocking access to the realized value (or None if unfulfilled)."""
-        with self._lock:
-            return self._value
+        realized, val = self._state.deref()
+        return val if realized else None
 
 
 class STMChannel(Generic[T]):

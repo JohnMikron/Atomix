@@ -1,30 +1,31 @@
-# Atomix STM Benchmarks 📊
+# Atomix v5.0 Benchmarks
 
-This directory contains scripts to verify the performance claims of Atomix STM.
+This directory contains reproducible benchmarks for Atomix v5.0 under both standard Python (`3.13`/`3.14`) and free-threaded Python (`3.13t`/`3.14t`, `PYTHON_GIL=0`), comparing Pure Python vs. the optional Rust `_native` backend.
 
-## 🏃 How to Run
+## How to Run
 
-1. **Basic Comparison**:
-   Compare STM performance against traditional `threading.Lock`.
+1. **Primary Free-Threading & Backend Comparison Suite (Recommended):**
+   ```bash
+   # Quick run (1, 2, 4, 8 threads)
+   python benchmarks/bench_nogil.py --quick --threads 1,2,4,8
+
+   # Side-by-side Pure Python vs Rust `_native` comparison on 3.14t
+   PYTHON_GIL=0 python3.14t benchmarks/bench_nogil.py --compare-backends --json-out bench_v5.json
+   ```
+   Measures:
+   - 1,000-account atomic bank transfers (STM vs. ordered per-account locks vs. global lock)
+   - 90% Read / 10% Write 4-key consistent state (MVCC STM vs. RWLock vs. global lock)
+   - `ConcurrentDict` vs. `dict + threading.Lock` (80/20 and 50/50 mixes)
+   - `AtomicCounter` vs. locked `int` counter
+   - `PersistentVector` / `TransientVector` and `PersistentHashMap` / `TransientHashMap` scaling
+
+2. **Legacy STM Microbenchmarks:**
    ```bash
    python benchmarks/compare_locks_vs_stm.py
-   ```
-
-2. **High Contention Test**:
-   Stress test the Adaptive Reaper and Contention Manager.
-   ```bash
    python benchmarks/benchmark_stm.py
    ```
 
-## 📈 Expected Results
+## Understanding the Results Honestly
 
-### Python < 3.13 (with GIL)
-On standard Python, `threading.Lock` will often be faster for simple increments because the GIL serializes everything anyway. STM provides **safety** and **semantic clarity** here, but the performance gains are limited by the GIL.
-
-### Python 3.13+ (Free-threading / No-GIL)
-This is where Atomix STM shines. 
-- **Readers never block writers**: In a read-heavy workload, STM can outperform Locks by 3x-5x because it uses MVCC snapshots.
-- **Scalability**: As thread counts increase, the overhead of "Lock Contention" (threads waiting for a single lock) grows exponentially, while STM's optimistic concurrency scales linearly with available CPU cores.
-
-## 🔍 Understanding the "Overhead"
-STM is a "Software" implementation of transactional memory. It records reads and writes to ensure atomicity. This bookkeeping has a cost (~2x-4x slower than a raw, uncontended lock). You use STM when you need **correctness** in complex state changes where multiple locks would cause deadlocks.
+- **Drop-In Primitives (`AtomicCounter`, `ConcurrentDict`)**: Under free-threaded `python3.14t` (`PYTHON_GIL=0`) with the Rust `_native` backend, `AtomicCounter` achieves **~15x** higher throughput than a lock-guarded counter at 8 threads (~2.26M vs ~146k ops/s), and `ConcurrentDict` reaches **~1.9M ops/s**.
+- **STM Overhead vs. Correctness**: Software Transactional Memory tracks read sets, write sets, MVCC versions, and retry/rollback logs. Hand-crafted ordered `threading.Lock`s will always beat Python-level STM on raw ops/sec for simple 2-object updates. Use STM when you want **deadlock-free composability, consistent multi-key snapshots, savepoints, and automatic rollback** across complex in-memory invariants.

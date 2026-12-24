@@ -2,11 +2,18 @@ import atexit
 import itertools
 import logging
 import os
+import random
 import sys
 import threading
 import time
-from collections import defaultdict
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
+import weakref
+from collections import defaultdict, deque
+from typing import Any, Deque, Dict, FrozenSet, List, Optional, Set, Tuple
+from ._backend import (
+    HAS_NATIVE,
+    NativeClock as _NativeClock,
+    NativeTxIdGenerator as _NativeTxIdGenerator,
+)
 from .versioning import VersionStamp
 
 PY_VERSION = sys.version_info
@@ -16,6 +23,10 @@ try:
     NO_GIL_ENABLED = not sys._is_gil_enabled()
 except AttributeError:
     NO_GIL_ENABLED = os.getenv("PYTHON_GIL") == "0"
+
+_NUM_SHARDS = 64
+_SHARD_MASK = _NUM_SHARDS - 1
+_INF_LOGICAL_TIME = (1 << 63) - 1
 
 
 class _SafeStreamHandler(logging.StreamHandler[Any]):
@@ -65,8 +76,43 @@ def _safe_log_error(msg: str) -> None:
     _safe_log(logging.ERROR, msg)
 
 
+class _ThreadLocalStats:
+    """Zero-lock per-thread counters and latency ring buffer aggregated on demand."""
+
+    __slots__ = (
+        "transactions",
+        "commits",
+        "aborts",
+        "conflicts",
+        "latencies",
+    )
+
+    def __init__(self) -> None:
+        self.transactions: int = 0
+        self.commits: int = 0
+        self.aborts: int = 0
+        self.conflicts: int = 0
+        self.latencies: Deque[float] = deque(maxlen=256)
+
+    def reset(self) -> None:
+        self.transactions = 0
+        self.commits = 0
+        self.aborts = 0
+        self.conflicts = 0
+        self.latencies.clear()
+
+
+class _ThreadLocalContentionStats:
+    """Zero-lock per-thread uncontended commit counter."""
+
+    __slots__ = ("commits",)
+
+    def __init__(self) -> None:
+        self.commits: int = 0
+
+
 class ContentionManager:
-    """Adaptive contention management preventing livelock with dynamic contention intensity tracking."""
+    """Adaptive contention management preventing livelock with lock-free uncontended commit path."""
 
     def __init__(
         self,
@@ -86,13 +132,28 @@ class ContentionManager:
         self._global_contention = 0
         self._total_retries = 0
         self._total_commits = 0
-        self._history_window: List[float] = []
+        self._history_window: Deque[float] = deque(maxlen=1000)
         self._max_history = 1000
         self._last_throughput = 0.0
+        self._tls = threading.local()
+        self._tls_lock = threading.Lock()
+        self._tls_list: List[_ThreadLocalContentionStats] = []
+
+    def _get_tls(self) -> _ThreadLocalContentionStats:
+        stats: Optional[_ThreadLocalContentionStats] = getattr(self._tls, "stats", None)
+        if stats is None:
+            stats = _ThreadLocalContentionStats()
+            self._tls.stats = stats
+            with self._tls_lock:
+                self._tls_list.append(stats)
+        return stats
+
+    def _sum_total_commits(self) -> int:
+        with self._tls_lock:
+            tls_total = sum(s.commits for s in self._tls_list)
+        return self._total_commits + tls_total
 
     def record_conflict(self, ref_ids: Set[int], retry_count: int = 0) -> float:
-        import random
-
         with self._contention_lock:
             self._global_contention += 1
             self._total_retries += 1
@@ -101,9 +162,7 @@ class ContentionManager:
                 self._contention_scores[ref_id] += 1
                 max_score = max(max_score, self._contention_scores[ref_id])
             self._history_window.append(time.time())
-            if len(self._history_window) > self._max_history:
-                self._history_window.pop(0)
-            total = self._total_commits + self._total_retries
+            total = self._sum_total_commits() + self._total_retries
             intensity = (self._total_retries / total) if total > 0 else 0.0
 
         exponent = min(max_score + retry_count, 15)
@@ -114,17 +173,28 @@ class ContentionManager:
         return float(min(backoff + jitter, self._max_backoff))
 
     def record_success(self, ref_ids: Set[int]) -> None:
+        # Fast path: zero lock acquisitions when there is no active contention.
+        if not self._global_contention and not self._contention_scores:
+            self._get_tls().commits += 1
+            return
         with self._contention_lock:
             self._total_commits += 1
-            self._global_contention = max(0, self._global_contention - 1)
+            if self._global_contention > 0:
+                self._global_contention -= 1
             for ref_id in ref_ids:
-                self._contention_scores[ref_id] = max(
-                    0, self._contention_scores[ref_id] - 1
-                )
+                score = self._contention_scores.get(ref_id, 0)
+                if score > 1:
+                    self._contention_scores[ref_id] = score - 1
+                elif score == 1:
+                    self._contention_scores.pop(ref_id, None)
+
+    def remove_ref(self, ref_id: int) -> None:
+        with self._contention_lock:
+            self._contention_scores.pop(ref_id, None)
 
     def get_contention_level(self) -> float:
         with self._contention_lock:
-            total = self._total_commits + self._total_retries
+            total = self._sum_total_commits() + self._total_retries
             if total == 0:
                 return 0.0
             return min(1.0, self._total_retries / total)
@@ -150,13 +220,11 @@ class ContentionManager:
             return (tx_id % (score + 1)) != 0
 
     def get_backoff_for_retry(self, retry_count: int, ref_ids: Set[int]) -> float:
-        import random
-
         with self._contention_lock:
             max_score = max(
                 (self._contention_scores.get(rid, 0) for rid in ref_ids), default=0
             )
-            total = self._total_commits + self._total_retries
+            total = self._sum_total_commits() + self._total_retries
             intensity = (self._total_retries / total) if total > 0 else 0.0
 
         exponent = min(retry_count + max_score, 15)
@@ -172,7 +240,7 @@ class ContentionManager:
                 "contention_level": self.get_contention_level(),
                 "throughput": self.get_throughput(),
                 "total_retries": self._total_retries,
-                "total_commits": self._total_commits,
+                "total_commits": self._sum_total_commits(),
                 "global_contention": self._global_contention,
             }
 
@@ -184,10 +252,16 @@ class ContentionManager:
             self._total_commits = 0
             self._history_window.clear()
             self._last_throughput = 0.0
+        with self._tls_lock:
+            for s in self._tls_list:
+                s.commits = 0
 
 
 class HistoryManager:
-    """Adaptive history retention based on active snapshots, access rates, and memory limits."""
+    """
+    Adaptive MVCC history retention with 64-way sharded active snapshot tracking
+    and lock-free O(1) retention-bound calculation.
+    """
 
     def __init__(
         self,
@@ -207,29 +281,55 @@ class HistoryManager:
             self._psutil_available = True
         except ImportError:
             pass
+        # Retained attribute for backward compatibility with direct inspection
         self._active_snapshots: Dict[int, Tuple[VersionStamp, float]] = {}
         self._snapshots_lock = threading.RLock()
-        self._access_patterns: Dict[int, List[float]] = defaultdict(list)
+        # 64-way sharded snapshot table + per-shard minimum logical time vector
+        self._snapshot_shards: Tuple[
+            Tuple[threading.Lock, Dict[int, Tuple[VersionStamp, float]]], ...
+        ] = tuple((threading.Lock(), {}) for _ in range(_NUM_SHARDS))
+        self._shard_mins: List[int] = [_INF_LOGICAL_TIME] * _NUM_SHARDS
+        self._access_patterns: Dict[int, Deque[float]] = {}
         self._patterns_lock = threading.RLock()
         self._cleanups_performed = 0
         self._snapshots_removed = 0
         self._memory_pressure_events = 0
 
     def register_snapshot(self, tx_id: int, version: VersionStamp) -> None:
-        with self._snapshots_lock:
-            self._active_snapshots[tx_id] = (version, time.time())
+        idx = tx_id & _SHARD_MASK
+        lock, shard = self._snapshot_shards[idx]
+        lt = version.logical_time
+        with lock:
+            shard[tx_id] = (version, time.time())
+            if lt < self._shard_mins[idx]:
+                self._shard_mins[idx] = lt
 
     def unregister_snapshot(self, tx_id: int) -> None:
-        with self._snapshots_lock:
-            self._active_snapshots.pop(tx_id, None)
+        idx = tx_id & _SHARD_MASK
+        lock, shard = self._snapshot_shards[idx]
+        with lock:
+            removed = shard.pop(tx_id, None)
+            if removed is not None:
+                if not shard:
+                    self._shard_mins[idx] = _INF_LOGICAL_TIME
+                elif removed[0].logical_time <= self._shard_mins[idx]:
+                    self._shard_mins[idx] = min(
+                        v.logical_time for v, _ in shard.values()
+                    )
 
     def get_retention_bound(self) -> int:
-        with self._snapshots_lock:
-            if not self._active_snapshots:
-                return 0
-            return min(
-                (v.logical_time for v, _ in self._active_snapshots.values()), default=0
-            )
+        """Lock-free exact minimum logical time across all active snapshots."""
+        min_time = min(self._shard_mins)
+        if min_time == _INF_LOGICAL_TIME:
+            # Also honor any directly injected legacy _active_snapshots entries
+            if self._active_snapshots:
+                with self._snapshots_lock:
+                    return min(
+                        (v.logical_time for v, _ in self._active_snapshots.values()),
+                        default=0,
+                    )
+            return 0
+        return min_time
 
     def compute_max_history(self, ref_id: int) -> int:
         base = self._default_max
@@ -254,31 +354,65 @@ class HistoryManager:
         return base
 
     def record_access(self, ref_id: int) -> None:
+        """O(1) bounded access recording with lock-free steady-state hot path."""
+        now = time.time()
+        accesses = self._access_patterns.get(ref_id)
+        if accesses is not None:
+            accesses.append(now)
+            return
         with self._patterns_lock:
-            accesses = self._access_patterns[ref_id]
-            accesses.append(time.time())
-            cutoff = time.time() - 60.0
-            self._access_patterns[ref_id] = [t for t in accesses if t > cutoff]
+            accesses = self._access_patterns.get(ref_id)
+            if accesses is None:
+                accesses = deque(maxlen=256)
+                self._access_patterns[ref_id] = accesses
+            accesses.append(now)
+
+    def remove_ref(self, ref_id: int) -> None:
+        with self._patterns_lock:
+            self._access_patterns.pop(ref_id, None)
 
     def cleanup_stale_snapshots(self, timeout: float = 300.0) -> int:
         current_time = time.time()
         removed = 0
-        with self._snapshots_lock:
-            stale = [
-                tx_id
-                for tx_id, (_, start_time) in self._active_snapshots.items()
-                if current_time - start_time > timeout
-            ]
-            for tx_id in stale:
-                self._active_snapshots.pop(tx_id)
-                removed += 1
+        for idx, (lock, shard) in enumerate(self._snapshot_shards):
+            with lock:
+                if not shard:
+                    continue
+                stale = [
+                    tx_id
+                    for tx_id, (_, start_time) in shard.items()
+                    if current_time - start_time > timeout
+                ]
+                if stale:
+                    for tx_id in stale:
+                        shard.pop(tx_id, None)
+                        removed += 1
+                    self._shard_mins[idx] = (
+                        min(v.logical_time for v, _ in shard.values())
+                        if shard
+                        else _INF_LOGICAL_TIME
+                    )
+        if self._active_snapshots:
+            with self._snapshots_lock:
+                stale_legacy = [
+                    tx_id
+                    for tx_id, (_, start_time) in self._active_snapshots.items()
+                    if current_time - start_time > timeout
+                ]
+                for tx_id in stale_legacy:
+                    self._active_snapshots.pop(tx_id, None)
+                    removed += 1
         self._cleanups_performed += 1
         self._snapshots_removed += removed
         return removed
 
     def get_stats(self) -> Dict[str, Any]:
+        active = 0
+        for lock, shard in self._snapshot_shards:
+            with lock:
+                active += len(shard)
         with self._snapshots_lock:
-            active = len(self._active_snapshots)
+            active += len(self._active_snapshots)
         with self._patterns_lock:
             tracked_refs = len(self._access_patterns)
         return {
@@ -290,6 +424,10 @@ class HistoryManager:
         }
 
     def reset(self) -> None:
+        for idx, (lock, shard) in enumerate(self._snapshot_shards):
+            with lock:
+                shard.clear()
+                self._shard_mins[idx] = _INF_LOGICAL_TIME
         with self._snapshots_lock:
             self._active_snapshots.clear()
         with self._patterns_lock:
@@ -348,7 +486,13 @@ class STMReaper(threading.Thread):
 
 
 class TransactionCoordinator:
-    """Coordinates transaction execution, registration, clock timing and diagnostics."""
+    """
+    Coordinates transaction execution, registration, clock timing and diagnostics.
+
+    Hot-path operations use hardware atomics (when `_native` is loaded), 64-way
+    sharded active transaction/snapshot registries, and lock-free thread-local
+    telemetry aggregation.
+    """
 
     _instance: Optional["TransactionCoordinator"] = None
     _init_lock = threading.Lock()
@@ -365,17 +509,30 @@ class TransactionCoordinator:
         self._ref_counter = itertools.count(1)
         self._logical_clock = 0
         self._clock_lock = threading.RLock()
-        self._refs: Dict[int, Any] = {}
+        self._native_clock: Any = (
+            _NativeClock() if (HAS_NATIVE and _NativeClock is not None) else None
+        )
+        self._native_tx_gen: Any = (
+            _NativeTxIdGenerator()
+            if (HAS_NATIVE and _NativeTxIdGenerator is not None)
+            else None
+        )
+        self._refs: weakref.WeakValueDictionary[int, Any] = (
+            weakref.WeakValueDictionary()
+        )
         self._refs_lock = threading.RLock()
         self._active_txs: Dict[int, Any] = {}
         self._txs_lock = threading.RLock()
+        self._tx_shards: Tuple[Tuple[threading.Lock, Dict[int, Any]], ...] = tuple(
+            (threading.Lock(), {}) for _ in range(_NUM_SHARDS)
+        )
         self._current_epoch = 0
         self._epoch_lock = threading.Lock()
         self._contention_manager = ContentionManager()
         self._history_manager = HistoryManager()
         self._commit_lock = threading.RLock()
         self._use_fine_grained_commits = True
-        self._latencies: List[float] = []
+        self._latencies: Deque[float] = deque(maxlen=2000)
         self._latency_lock = threading.RLock()
         self._reaper = STMReaper(self, interval=5.0)
         self._reaper.start()
@@ -388,55 +545,92 @@ class TransactionCoordinator:
             "total_aborts": 0,
             "total_conflicts": 0,
         }
+        self._tls = threading.local()
+        self._tls_stats_lock = threading.Lock()
+        self._tls_stats_list: List[_ThreadLocalStats] = []
         _safe_log_info("TransactionCoordinator initialized")
+
+    def _get_tls_stats(self) -> _ThreadLocalStats:
+        stats: Optional[_ThreadLocalStats] = getattr(self._tls, "stats", None)
+        if stats is None:
+            stats = _ThreadLocalStats()
+            self._tls.stats = stats
+            with self._tls_stats_lock:
+                self._tls_stats_list.append(stats)
+        return stats
 
     def reset(self) -> None:
         with self._init_lock:
             self._logical_clock = 0
+            if self._native_clock is not None:
+                self._native_clock.reset()
             self._current_epoch = 0
-            self._refs.clear()
-            self._active_txs.clear()
-            self._stats = {
-                "total_transactions": 0,
-                "total_commits": 0,
-                "total_aborts": 0,
-                "total_conflicts": 0,
-            }
+            with self._refs_lock:
+                self._refs.clear()
+            with self._txs_lock:
+                self._active_txs.clear()
+            for lock, shard in self._tx_shards:
+                with lock:
+                    shard.clear()
+            with self._stats_lock:
+                self._stats = {
+                    "total_transactions": 0,
+                    "total_commits": 0,
+                    "total_aborts": 0,
+                    "total_conflicts": 0,
+                }
+            with self._tls_stats_lock:
+                for s in self._tls_stats_list:
+                    s.reset()
             with self._latency_lock:
                 self._latencies.clear()
             self._contention_manager.reset()
             self._history_manager.reset()
-            if hasattr(self, "_reaper") and self._reaper.is_alive():
-                self._reaper.stop()
+            if hasattr(self, "_reaper"):
+                atexit.unregister(self._reaper.stop)
+                if self._reaper.is_alive():
+                    self._reaper.stop()
             self._reaper = STMReaper(self, interval=5.0)
             self._reaper.start()
             atexit.register(self._reaper.stop)
 
     def record_latency(self, latency: float) -> None:
-        """Record commit latency sample."""
-        with self._latency_lock:
-            self._latencies.append(latency)
-            if len(self._latencies) > 2000:
-                self._latencies.pop(0)
+        """Record commit latency sample in O(1) lock-free per-thread ring buffer."""
+        self._get_tls_stats().latencies.append(latency)
 
     def new_transaction_id(self) -> int:
-        with self._stats_lock:
-            self._stats["total_transactions"] += 1
+        self._get_tls_stats().transactions += 1
+        if self._native_tx_gen is not None:
+            return int(self._native_tx_gen.next_id())
         return next(self._tx_counter)
 
     def new_ref_id(self) -> int:
         return next(self._ref_counter)
 
     def get_logical_time(self) -> int:
+        if self._native_clock is not None:
+            return int(self._native_clock.now())
         with self._clock_lock:
             return self._logical_clock
 
     def advance_clock(self) -> int:
+        if self._native_clock is not None:
+            return int(self._native_clock.advance())
         with self._clock_lock:
             self._logical_clock += 1
             return self._logical_clock
 
+    def get_snapshot_version(self, tx_id: int = 0) -> VersionStamp:
+        """Capture current logical clock as a read snapshot without advancing it."""
+        return VersionStamp(
+            epoch=self._current_epoch,
+            logical_time=self.get_logical_time(),
+            transaction_id=tx_id,
+            physical_time=time.time(),
+        )
+
     def create_version_stamp(self, tx_id: int) -> VersionStamp:
+        """Advance logical clock and mint a new monotonic write version stamp."""
         return VersionStamp(
             epoch=self._current_epoch,
             logical_time=self.advance_clock(),
@@ -453,49 +647,69 @@ class TransactionCoordinator:
     def unregister_ref(self, ref_id: int) -> None:
         with self._refs_lock:
             self._refs.pop(ref_id, None)
+        self._history_manager.remove_ref(ref_id)
+        self._contention_manager.remove_ref(ref_id)
 
     def get_ref(self, ref_id: int) -> Optional[Any]:
         with self._refs_lock:
             return self._refs.get(ref_id)
 
     def register_transaction(self, tx: Any) -> None:
-        with self._txs_lock:
-            self._active_txs[tx.id] = tx
+        idx = tx.id & _SHARD_MASK
+        lock, shard = self._tx_shards[idx]
+        with lock:
+            shard[tx.id] = tx
         self._history_manager.register_snapshot(tx.id, tx.snapshot_version)
 
     def unregister_transaction(self, tx_id: int) -> None:
-        with self._txs_lock:
-            self._active_txs.pop(tx_id, None)
+        idx = tx_id & _SHARD_MASK
+        lock, shard = self._tx_shards[idx]
+        with lock:
+            shard.pop(tx_id, None)
         self._history_manager.unregister_snapshot(tx_id)
 
     def get_active_transactions(self) -> List[Any]:
-        with self._txs_lock:
-            return list(self._active_txs.values())
+        result: List[Any] = []
+        for lock, shard in self._tx_shards:
+            with lock:
+                if shard:
+                    result.extend(shard.values())
+        return result
 
     def detect_conflicts(
-        self, tx: Any, read_set: Dict[int, VersionStamp], write_set: Set[int]
+        self,
+        tx: Any,
+        read_set: Dict[int, VersionStamp],
+        write_set: Set[int],
+        touched_refs: Optional[Dict[int, Any]] = None,
     ) -> Optional[FrozenSet[int]]:
-        conflicting = set()
+        """
+        TL2 non-blocking read-set validation.
+
+        Crucially NEVER acquires Ref._lock on read-only refs, eliminating AB-BA
+        deadlocks between transactions with crossed read/write sets while also
+        detecting concurrent writers (preventing write skew).
+        """
+        tx_id = getattr(tx, "id", -1)
+        conflicting: Set[int] = set()
         for ref_id, read_version in read_set.items():
-            ref = self.get_ref(ref_id)
+            ref = touched_refs.get(ref_id) if touched_refs is not None else None
+            if ref is None:
+                ref = self.get_ref(ref_id)
             if ref is None:
                 continue
-            current_version = ref._get_version()
-            if current_version != read_version:
+            if not ref._validate_read_version(read_version, tx_id):
                 conflicting.add(ref_id)
         return frozenset(conflicting) if conflicting else None
 
     def record_conflict(self, conflicting_refs: FrozenSet[int]) -> None:
-        with self._stats_lock:
-            self._stats["total_conflicts"] += len(conflicting_refs)
+        self._get_tls_stats().conflicts += len(conflicting_refs)
 
     def record_commit(self) -> None:
-        with self._stats_lock:
-            self._stats["total_commits"] += 1
+        self._get_tls_stats().commits += 1
 
     def record_abort(self) -> None:
-        with self._stats_lock:
-            self._stats["total_aborts"] += 1
+        self._get_tls_stats().aborts += 1
 
     @property
     def contention(self) -> ContentionManager:
@@ -508,26 +722,55 @@ class TransactionCoordinator:
     def get_stats(self) -> Dict[str, Any]:
         with self._stats_lock:
             stats: Dict[str, Any] = dict(self._stats)
+
+        all_latencies: List[float] = []
+        with self._latency_lock:
+            if self._latencies:
+                all_latencies.extend(self._latencies)
+
+        with self._tls_stats_lock:
+            for s in self._tls_stats_list:
+                stats["total_transactions"] += s.transactions
+                stats["total_commits"] += s.commits
+                stats["total_aborts"] += s.aborts
+                stats["total_conflicts"] += s.conflicts
+                if s.latencies:
+                    all_latencies.extend(s.latencies)
+
         stats.update(self._contention_manager.get_metrics())
         stats.update(self._history_manager.get_stats())
-        with self._txs_lock:
-            stats["active_transactions"] = len(self._active_txs)
+
+        active_count = 0
+        for lock, shard in self._tx_shards:
+            with lock:
+                active_count += len(shard)
+        stats["active_transactions"] = active_count
+
         with self._refs_lock:
             stats["registered_refs"] = len(self._refs)
 
-        with self._latency_lock:
-            if self._latencies:
-                sorted_lats = sorted(self._latencies)
-                n = len(sorted_lats)
-                stats["latency_p50"] = sorted_lats[int(n * 0.50)]
-                stats["latency_p99"] = sorted_lats[min(int(n * 0.99), n - 1)]
-                stats["latency_avg"] = sum(sorted_lats) / n
-            else:
-                stats["latency_p50"] = 0.0
-                stats["latency_p99"] = 0.0
-                stats["latency_avg"] = 0.0
+        if all_latencies:
+            sorted_lats = sorted(all_latencies)
+            n = len(sorted_lats)
+            p50 = sorted_lats[int(n * 0.50)]
+            p99 = sorted_lats[min(int(n * 0.99), n - 1)]
+            avg = sum(sorted_lats) / n
+        else:
+            p50 = 0.0
+            p99 = 0.0
+            avg = 0.0
+
+        stats["latency_p50"] = p50
+        stats["latency_p99"] = p99
+        stats["latency_avg"] = avg
+        # Convenient millisecond aliases & commits alias matching README examples
+        stats["commits"] = stats["total_commits"]
+        stats["p50_latency_ms"] = p50 * 1000.0
+        stats["p99_latency_ms"] = p99 * 1000.0
+        stats["avg_latency_ms"] = avg * 1000.0
 
         stats["fine_grained_commits"] = self._use_fine_grained_commits
+        stats["native_backend"] = HAS_NATIVE
         return stats
 
     def get_refs_snapshot(self) -> List[Any]:

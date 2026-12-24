@@ -1,50 +1,15 @@
-# Atomix STM (v4.4.0)
+# Atomix v5.0.0
 
-**Software Transactional Memory for Python 3.13+ (No-GIL Ready)**
-
-Atomix STM provides a thread-safe way to manage shared state without the complexity of deadlocks, race conditions, or explicit locking.
+**Free-Threading Concurrency Primitives (`ConcurrentDict`, `AtomicCounter`, Sharded LRU, `asyncio` Bridge) + Deadlock-Free TL2/MVCC Software Transactional Memory for Python 3.13+ / 3.14+ (No-GIL Ready)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.13+](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.13+](https://img.shields.io/badge/python-3.13%20%7C%203.13t%20%7C%203.14%20%7C%203.14t-blue.svg)](https://www.python.org/downloads/)
+[![Free Threading](https://img.shields.io/badge/free--threading-gil__used%3Dfalse-brightgreen.svg)](https://peps.python.org/pep-0703/)
 
----
+Atomix gives Python 3.13t/3.14t developers two layers of concurrency tools in one zero-dependency package (with an optional Rust/PyO3 `gil_used=false` native accelerator and automatic pure-Python fallback):
 
-## Why Atomix?
-
-Coordinating shared state with manual locking can be difficult, often leading to deadlocks, priority inversion, or race conditions. **Atomix STM** addresses these challenges by providing:
-
-- **Atomic Transactions**: State transitions are all-or-nothing (ACID semantics in-memory).
-- **Consistent Reads**: Transactions observe a consistent snapshot of the state without blocking writers (MVCC).
-- **Isolated State**: Transactions execute in isolation with speculative write-buffers.
-- **Free-Threading Safe & Parallel Commits**: Built for Python 3.13+ free-threading. Read paths are lock-free and fully concurrent. Commits employ a fine-grained, TL2-style ordered lock strategy: transactions touching disjoint `Ref` sets commit concurrently in parallel across all CPU cores without blocking each other.
-
----
-
-## Quick Start
-
-```python
-from atomix_stm import Ref, dosync, atomically
-
-# 1. Define shared state
-balance_a = Ref(1000)
-balance_b = Ref(500)
-
-
-# 2. Perform atomic operations
-@atomically
-def transfer():
-    if balance_a.value < 200:
-        raise ValueError("Insufficient funds")
-    balance_a.alter(lambda x: x - 200)
-    balance_b.alter(lambda x: x + 200)
-
-
-# 3. Safe, concurrent execution
-transfer()
-
-print(f"Balance A: {balance_a.value}")  # 800
-print(f"Balance B: {balance_b.value}")  # 700
-```
+1. **Drop-In Free-Threading Primitives** for existing codebases migrating to No-GIL: `ConcurrentDict`, `AtomicCounter` / `AtomicInt` / `AtomicBool`, `ThreadSafeLRUCache`, and a non-blocking `asyncio` bridge (`async_dosync`, `AsyncSTMChannel`, `AsyncSTMPromise`).
+2. **Composable, Deadlock-Free STM** (Clojure-inspired): `Ref`, `dosync`, `@atomically`, `savepoint()`, deferred post-commit `@io` / `on_commit()`, `Atom`, `STMPromise`, `STMChannel`, `STMQueue`, `STMAgent`, and structural-sharing `PersistentVector` / `PersistentHashMap` + $O(1)$ transients.
 
 ---
 
@@ -54,158 +19,147 @@ print(f"Balance B: {balance_b.value}")  # 700
 pip install atomix-stm
 ```
 
-> [!NOTE]
-> **Compatibility**: Atomix STM requires **Python 3.13+** as it is built to utilize the concurrency features of free-threaded Python.
-
----
-
-## Features
-
-- **MVCC (Multi-Version Concurrency Control)**: Lock-free readers never block writers.
-- **TL2 Fine-Grained Parallel Commits**: Canonical ordered acquisition of locks allows disjoint transactions to commit simultaneously across CPU cores.
-- **`Ref`**: Transactional reference coordinating multiple values atomically.
-- **`Atom`**: Independent atomic reference supporting lock-free compare-and-set (CAS) and watchers.
-- **`STMPromise`**: Write-once atomic transactional promises with timeouts.
-- **`STMChannel`**: Transactional bounded message-passing channels with backpressure (Go/core.async style).
-- **Savepoints & Partial Rollback**: `savepoint()` context manager for nested transaction scoping and error isolation.
-- **Persistent & Transient Data Structures**: Immutable `PersistentVector` and `PersistentHashMap` with $O(1)$ mutable `TransientVector` and `TransientHashMap` batch builders.
-- **`STMAgent`**: Asynchronous state manager with thread pool and error tracking.
-- **`STMQueue`**: Transactional FIFO queue with blocking retrieval and retry semantics.
-- **`STMVar`**: Thread-local dynamic variable bindings.
-- **Advanced Diagnostics**: Built-in latency metrics (P50, P99, avg latency, conflict/abort counters) via `get_stm_stats()`.
-
----
-
-## Core API & Examples
-
-### Transactions with `Ref`
+- Prebuilt native Rust wheels (`atomix_stm._native`, declared `#[pymodule(gil_used = false)]`) are built for `cp313`, `cp313t`, `cp314`, and `cp314t` on Linux, macOS, and Windows.
+- On any other platform or Python build, installation falls back automatically to the universal pure-Python wheel (`py3-none-any`) with zero required dependencies.
+- Check the active backend at runtime:
 
 ```python
-from atomix_stm import Ref, atomically, dosync
+from atomix_stm import get_backend_info
+
+print(get_backend_info())
+# {'backend': 'rust' | 'python', 'gil_used': False, 'free_threading_safe': True, ...}
+```
+
+Set `ATOMIX_DISABLE_NATIVE=1` to force the pure-Python backend for debugging or A/B benchmarking.
+
+---
+
+## Quick Start 1 — Drop-In No-GIL Primitives (5 Lines)
+
+Most codebases testing `python3.13t` / `python3.14t` do not want to rewrite everything into transactions on day one. Start with thread-safe drop-ins:
+
+```python
+from atomix_stm import ConcurrentDict, AtomicCounter, ThreadSafeLRUCache, REMOVE
+
+# 64-way sharded concurrent map (safe iteration, atomic compute/CAS)
+sessions = ConcurrentDict(num_shards=64)
+sessions.put_if_absent("user:1", {"hits": 0})
+sessions.compute("user:1", lambda cur: {"hits": (cur["hits"] if cur else 0) + 1})
+sessions.compute("expired", lambda _: REMOVE)
+
+# Hardware-atomic counter (Rust AtomicI64 when native backend is loaded)
+requests = AtomicCounter(0)
+requests.inc()
+
+# Sharded LRU cache with optional TTL (no single global lock)
+cache = ThreadSafeLRUCache(maxsize=10_000, ttl=60.0, num_shards=16)
+value = cache.get_or_compute("profile:42", lambda: {"name": "Ada"})
+```
+
+---
+
+## Quick Start 2 — Deadlock-Free Multi-Object Transactions (STM)
+
+When invariants span multiple objects (balances, order books, graph state, multi-key config snapshots), use STM without manual lock ordering:
+
+```python
+from atomix_stm import Ref, atomically, io, savepoint, SavepointRollbackException
+
+balance_a = Ref(1000)
+balance_b = Ref(500)
+
+
+@io
+def emit_audit_event(amount: int) -> None:
+    # Deferred strictly until commit succeeds; never runs twice on retry or abort
+    print(f"Committed transfer of {amount}")
+
+
+@atomically
+def transfer(amount: int) -> None:
+    if balance_a.value < amount:
+        raise ValueError("Insufficient funds")
+    balance_a.alter(lambda x: x - amount)
+    balance_b.alter(lambda x: x + amount)
+    emit_audit_event(amount)
+
+
+transfer(200)
+print(balance_a.value, balance_b.value)  # 800 700
+```
+
+---
+
+## Quick Start 3 — Native `asyncio` Bridge
+
+Bridge FastAPI / `asyncio` tasks with worker threads and STM without blocking the event loop:
+
+```python
+import asyncio
+from atomix_stm import Ref, async_atomically, AsyncSTMChannel, AsyncSTMPromise
 
 counter = Ref(0)
 
 
-# Decorator form
-@atomically
-def increment():
-    counter.alter(lambda x: x + 1)
+@async_atomically(offload=True)
+def increment_in_worker() -> int:
+    # Runs in a thread pool; retries yield via `await asyncio.sleep(backoff)`
+    return counter.alter(lambda x: x + 1)
 
 
-increment()
+async def main() -> None:
+    await asyncio.gather(*(increment_in_worker() for _ in range(100)))
+    print(counter.value)  # 100
 
-# Function form
-dosync(lambda: counter.alter(lambda x: x + 1))
+    ch: AsyncSTMChannel[int] = AsyncSTMChannel(maxsize=16)
+    p: AsyncSTMPromise[str] = AsyncSTMPromise()
+    await ch.send(42)
+    print(await ch.receive())  # 42
+    p.deliver("done")
+    print(await p.deref(timeout=1.0))  # "done"
 
-print(counter.value)  # 2
+
+asyncio.run(main())
 ```
 
-### Savepoints & Partial Rollback
+---
 
-Isolate sub-operations or implement speculative transaction branches without aborting the parent transaction:
+## When to Use What (Honest Engineering Trade-Offs)
 
-```python
-from atomix_stm import Ref, atomically, savepoint, SavepointRollbackException
+| Workload | Recommended Tool | Why |
+|---|---|---|
+| Single shared counter / flag | `AtomicCounter` / `AtomicBool` | Minimal overhead; STM is overkill for a single scalar. |
+| Shared dictionary under concurrent R/W | `ConcurrentDict` | 64-way sharding, snapshot iteration, atomic `compute`/`CAS`. |
+| Hot multi-threaded cache with TTL | `ThreadSafeLRUCache` | Sharded LRU avoids `functools.lru_cache`'s single global lock. |
+| Multi-object invariants (e.g. transfers, multi-key snapshots) | `Ref` + `dosync` / `@atomically` | Deadlock-free TL2 commits + MVCC snapshots + automatic rollback & savepoints. |
+| Simple 2-lock critical section needing absolute peak throughput | Ordered `threading.Lock` | Hand-crafted ordered per-object locks will always beat pure-Python STM on raw ops/sec. |
+| Durable ACID across restarts/processes | SQLite / PostgreSQL / Redis | Atomix is strictly in-memory concurrency, not durable storage. |
 
-account = Ref(100)
-log = Ref([])
+---
 
+## Key Features & Architecture (v5.0)
 
-@atomically
-def risky_operation():
-    account.alter(lambda x: x - 50)
+- **Deadlock-Free TL2 + MVCC Snapshot Isolation:**
+  - Read-only transactions execute on a lock-free MVCC fast path without acquiring write locks or advancing the global logical clock.
+  - Read-write transactions acquire per-`Ref` write locks in ascending ID order and validate read sets non-blockingly (`_commit_lock_owner`), eliminating AB-BA deadlocks and preventing write skew.
+- **64-Way Sharded Coordinator & Zero Memory Leaks:**
+  - Active transactions and MVCC snapshots are sharded across 64 buckets with lock-free $O(1)$ `get_retention_bound()`.
+  - `Ref` registry uses `weakref.WeakValueDictionary` so unused `Ref` objects are garbage-collected cleanly.
+  - Telemetry counters and latencies aggregate from lock-free per-thread ring buffers.
+- **Optional Rust/PyO3 Accelerator (`atomix_stm._native`):**
+  - Compiled with `#[pymodule(gil_used = false)]` so importing it never re-enables the GIL on `3.13t`/`3.14t`.
+  - Hardware `AtomicU64` clock & ID generator, `AtomicI64`/`AtomicBool`, `NativeSeqLock`, `NativeConcurrentDict`, and `NativePersistentHashMap`.
+  - Never invokes Python `__hash__`, `__eq__`, user callbacks, or `__del__` while holding any Rust lock.
+- **True Persistent & $O(1)$ Transient Collections:**
+  - `PersistentVector` / `TransientVector`: 32-way bit-partitioned vector trie with tail buffer ($O(1)$ amortized `conj`/`pop`, $O(1)$ `as_transient()`/`persistent()`).
+  - `PersistentHashMap` / `TransientHashMap`: HAMT with path-owned copy-on-write $O(1)$ transient transitions.
+  - `STMQueue` / `STMChannel`: Okasaki two-stack persistent queue ($O(1)$ enqueue/amortized dequeue) with lost-wakeup-free condition synchronization.
+- **Safe Post-Commit Side Effects (`@io` & `on_commit`):**
+  - Queued callbacks participate in `savepoint()` rollbacks, clear on retry/abort, and fire strictly once after durable commit.
 
-    # Try a speculative branch
-    with savepoint():
-        account.alter(lambda x: x - 1000)  # Overdraft
-        # Rolled back automatically on SavepointRollbackException
-        raise SavepointRollbackException("Branch cancelled")
+---
 
-    log.alter(lambda l: l + ["Branch handled safely"])
-
-
-risky_operation()
-print(account.value)  # 50 (overdraft was undone, top-level change persisted)
-```
-
-### Transient Collections (High-Performance Batch Mutations)
-
-Perform bulk modifications in $O(1)$ operations before freezing into persistent data structures:
-
-```python
-from atomix_stm import PersistentVector, PersistentHashMap
-
-# Batch mutating a vector
-vec = PersistentVector((1, 2, 3))
-trans = vec.as_transient()
-for i in range(4, 1000):
-    trans.conj(i)
-fast_vec = trans.persistent()
-
-# Batch mutating a hash map
-hmap = PersistentHashMap.from_dict({"a": 1})
-m_trans = hmap.as_transient()
-for i in range(1000):
-    m_trans.assoc(f"key_{i}", i)
-fast_map = m_trans.persistent()
-```
-
-### Promises (`STMPromise`)
-
-Thread-safe, write-once atomic resolution:
-
-```python
-from atomix_stm import promise, run_concurrent
-
-p = promise()
-
-
-def worker():
-    p.deliver("computed result")
-
-
-run_concurrent([worker])
-result = p.deref(timeout=2.0)
-print(result)  # "computed result"
-```
-
-### Channels (`STMChannel`)
-
-Transactional message passing with bounded buffers:
-
-```python
-from atomix_stm import channel
-
-chan = channel(maxsize=10)
-chan.send("job_payload")
-item = chan.receive()
-print(item)  # "job_payload"
-```
-
-### Atoms (Lock-Free CAS)
-
-```python
-from atomix_stm import Atom
-
-a = Atom(0)
-a.swap(lambda x: x + 1)
-a.compare_and_set(1, 42)
-a.add_watcher("log", lambda old, new: print(f"{old} -> {new}"))
-```
-
-### Agents (Async State)
-
-```python
-from atomix_stm import STMAgent
-
-agent = STMAgent(0)
-agent.send(lambda x: x + 10)
-result = agent.await_value(timeout=5.0)
-print(result)  # 10
-print(agent.errors)  # []
-```
-
-### Telemetry & Latency Profiling
+## Telemetry & Latency Profiling
 
 ```python
 from atomix_stm import get_stm_stats
@@ -216,51 +170,44 @@ print(f"Aborts: {stats['total_aborts']}")
 print(f"Average Latency: {stats['avg_latency_ms']:.3f} ms")
 print(f"P50 Latency: {stats['p50_latency_ms']:.3f} ms")
 print(f"P99 Latency: {stats['p99_latency_ms']:.3f} ms")
+print(f"Native Backend: {stats['native_backend']}")
 ```
 
 ---
 
-## Performance & Benchmarks
+## Honest Benchmarks & Reproduction
 
-Measured on Python 3.13 comparing standard `threading.Lock` against Atomix STM under both single-ref hotspot contention and multi-ref parallel disjoint commits (500 operations per thread):
+Run the included benchmark suite on your machine (ideally on free-threaded `python3.13t` / `python3.14t` with `PYTHON_GIL=0` and the Rust backend built via `maturin develop --release`):
 
-| Threads | Standard Lock | STM Hotspot | STM Disjoint | Disjoint Throughput |
-| :---: | :---: | :---: | :---: | :---: |
-| **1** | 0.0005 s | 0.0286 s | 0.0291 s | **17,197 ops/s** |
-| **2** | 0.0009 s | 0.0694 s | 0.0571 s | **17,518 ops/s** |
-| **4** | 0.0016 s | 0.1816 s | 0.2568 s | **7,787 ops/s** |
-| **8** | 0.0048 s | 0.6149 s | 0.2531 s | **15,801 ops/s** |
-| **16** | 0.0058 s | 2.6449 s | 0.8598 s | **9,304 ops/s** |
+```bash
+# Quick pure-Python run
+python benchmarks/bench_nogil.py --quick --threads 1,2,4
 
-- **Hotspot Contention**: When multiple threads contend on a single shared `Ref`, Atomix resolves conflicts with adaptive contention backoff, guaranteeing zero lost updates.
-- **Disjoint Concurrency**: When threads operate across independent `Ref` sets, the TL2 commit engine commits in parallel across cores without serializing, achieving up to 17,500 operations per second in pure Python.
-- **Benchmark Context**: `threading.Lock` on a single counter executes at C-level without MVCC snapshots, retry/rollback tracking, or multi-ref composability; STM is designed for deadlock-free multi-object coordination rather than single-counter increments. Throughput drops at 16 threads under standard GIL scheduling and CPU oversubscription beyond physical cores (use a free-threaded `python3.13t` / `PYTHON_GIL=0` build for true multi-core scaling).
+# Full Pure-Python vs Rust `_native` comparison on free-threaded Python
+PYTHON_GIL=0 python3.14t benchmarks/bench_nogil.py --compare-backends --json-out bench_v5.json
+```
 
----
+Baseline reference measured on **Windows 11 (12-core CPU), Python 3.14.5 free-threading (`GIL enabled: False`)** comparing Pure Python vs. compiled Rust `_native` (`gil_used = false`) at **8 threads**:
 
-## ⚠️ Known Characteristics & Design Trade-offs
+| Workload (8 threads, `PYTHON_GIL=0`) | Pure Python | Rust `_native` | Speedup |
+|---|---:|---:|---:|
+| `AtomicCounter` (`inc`) | 146,507 ops/s | **2,263,276 ops/s** | **15.45x** |
+| `ConcurrentDict` (80% Read / 20% Write) | 1,377,344 ops/s | **1,905,315 ops/s** | **1.38x** |
+| `ConcurrentDict` (50% Read / 50% Write) | 1,543,853 ops/s | **1,728,213 ops/s** | **1.12x** |
+| 1,000-Account Bank Transfers STM | 37,413 ops/s | **39,039 ops/s** | **1.04x** |
+| 90% Read / 10% Write 4-Key MVCC STM | 28,511 ops/s | **28,547 ops/s** | **1.00x** |
 
-While Atomix STM is designed for coordinating shared state in concurrent Python programs (including free-threaded Python 3.13+), keep in mind:
+Single-thread persistent & transient collections (10k ops):
+- `TransientVector.conj` + `persistent()`: **3,295,870 ops/s** (3.03 ms)
+- `PersistentVector.conj`: **976,849 ops/s** (10.24 ms)
+- `TransientHashMap.assoc` + `persistent()`: **226,848 ops/s**
 
-1. **Fine-Grained Commit Synchronization**: Disjoint transactions commit concurrently in parallel. Transactions writing to the exact same `Ref` instances will acquire ordered per-ref locks, preventing lost updates and deadlocks.
-2. **Memory Footprint**: Multi-version concurrency control keeps historical versions of values to support read-only transactions. While a background reaper cleans up stale versions, memory usage is higher than in-place mutations.
-3. **Pure Python Implementation**: Atomix is written in 100% pure Python with zero external C/Rust binary dependencies, maximizing portability and compatibility across all platforms while leveraging `__slots__`, fast bitwise indexing, and Python 3.13 specialization.
-4. **Side Effects**: Transactions may be retried multiple times before committing. Do not perform side effects (such as network calls or console I/O) directly inside `dosync` blocks unless wrapped in the `io()` decorator.
-
----
-
-## Licensing
-
-This project is licensed under the **MIT License**. See [LICENSE](https://github.com/JohnMikron/Atomix/blob/main/LICENSE) for details.
+> **Honest Note:** For STM transactions, most of the per-op time is spent executing the user's Python transaction body (`dosync` closure, `Ref.deref`/`set`), which is why STM scales ~3x from GIL to 8-thread No-GIL (~13.5k -> ~39k ops/s) while the Rust clock/SeqLock gain is modest (~4%) compared to the massive **15.45x** speedup on `AtomicCounter` and **1.38x** speedup (~1.9M ops/s) on `ConcurrentDict`.
 
 ---
 
-## Contributing
+## Licensing & Contributing
 
-We welcome contributions! Please see our [Contributing Guide](https://github.com/JohnMikron/Atomix/blob/main/CONTRIBUTING.md) for dev setup, testing, and style guide details.
-
-Please also review our [Code of Conduct](https://github.com/JohnMikron/Atomix/blob/main/CODE_OF_CONDUCT.md) and [Security Policy](https://github.com/JohnMikron/Atomix/blob/main/SECURITY.md).
-
----
+Licensed under the **MIT License** — see [LICENSE](LICENSE). Contributions welcome; see [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md).
 
 © 2026 John Mikron.

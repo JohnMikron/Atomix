@@ -1,5 +1,6 @@
-import time
+import contextvars
 import threading
+import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any, Optional
@@ -47,14 +48,20 @@ class VersionStamp:
         return hash((self.epoch, self.logical_time, self.transaction_id))
 
 
+# ContextVar isolates both OS threads (including Python 3.13t/3.14t free-threading)
+# and concurrent asyncio.Tasks running on the same event loop thread.
+_tx_var: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "atomix_current_tx", default=None
+)
+# Retained for backward compatibility with any caller inspecting module globals.
 _tx_context = threading.local()
 
 
 def _get_current_transaction() -> Optional[Any]:
-    """Get the current thread-active Transaction object."""
-    return getattr(_tx_context, "tx", None)
+    """Get the current thread/task-active Transaction object."""
+    return _tx_var.get()
 
 
 def _set_current_transaction(tx: Optional[Any]) -> None:
-    """Set the current thread-active Transaction object."""
-    _tx_context.tx = tx
+    """Set the current thread/task-active Transaction object."""
+    _tx_var.set(tx)
