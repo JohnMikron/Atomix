@@ -33,7 +33,6 @@ jobs:
       - name: Run full test suite (Pure-Python backend)
         env:
           ATOMIX_DISABLE_NATIVE: "1"
-          PYTHON_GIL: "0"
         run: |
           python -c "import sys; print(sys.version, 'GIL enabled:', getattr(sys, '_is_gil_enabled', lambda: True)())"
           python -m pytest -v
@@ -56,19 +55,18 @@ jobs:
       - name: Install maturin & pytest
         run: python -m pip install --upgrade pip maturin pytest
       - name: Build native wheel
-        run: maturin build --release --interpreter "$(which python || where python | head -n 1)" --out dist
-        shell: bash
+        run: |
+          python -c "import subprocess, sys; subprocess.check_call([sys.executable, '-m', 'maturin', 'build', '--release', '--interpreter', sys.executable, '--out', 'dist'])"
       - name: Install built wheel & verify gil_used=false
         run: |
           python -m pip install --force-reinstall dist/*.whl
           python -I -c "import sys, atomix_stm; info = atomix_stm.get_backend_info(); print('Backend:', info); assert info['backend'] == 'rust', info; assert info['gil_used'] is False"
       - name: Run full test suite (Rust native backend)
-        run: python -m pytest -v --import-mode=importlib tests/
+        run: python -m pytest -v tests/
       - name: Run parity suite (Pure Python vs Rust)
         run: |
-          ATOMIX_DISABLE_NATIVE=1 python -m pytest -v tests/test_v5_concurrency_stress.py
-          ATOMIX_DISABLE_NATIVE=0 python -m pytest -v tests/test_v5_concurrency_stress.py
-        shell: bash
+          python -c "import os, subprocess, sys; env = dict(os.environ, ATOMIX_DISABLE_NATIVE='1'); subprocess.check_call([sys.executable, '-m', 'pytest', '-v', 'tests/test_v5_concurrency_stress.py'], env=env)"
+          python -c "import os, subprocess, sys; env = dict(os.environ, ATOMIX_DISABLE_NATIVE='0'); subprocess.check_call([sys.executable, '-m', 'pytest', '-v', 'tests/test_v5_concurrency_stress.py'], env=env)"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}-py${{ matrix.python-version }}
