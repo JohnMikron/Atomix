@@ -3,18 +3,36 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build-rust-wheels:
-    name: Build Native Wheels (${{ matrix.os }} / py${{ matrix.python-version }})
+  build-linux-wheels:
+    name: Build Linux manylinux Wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build manylinux wheels for 3.13 / 3.13t / 3.14 / 3.14t
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist -i python3.13 python3.13t python3.14 python3.14t
+          manylinux: auto
+      - name: Upload Linux wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux
+          path: dist/*.whl
+
+  build-macos-windows-wheels:
+    name: Build Native Wheel (${{ matrix.os }} / py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-latest, windows-latest]
         python-version: ["3.13", "3.13t", "3.14", "3.14t"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -28,11 +46,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip maturin
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            maturin build --release --compatibility manylinux2014 --interpreter "$(which python)" --out dist
-          else
-            maturin build --release --interpreter "$(which python || where python | head -n 1)" --out dist
-          fi
+          maturin build --release --interpreter "$(which python || where python | head -n 1)" --out dist
       - name: Upload native wheel
         uses: actions/upload-artifact@v4
         with:
@@ -84,7 +98,7 @@ jobs:
           path: dist/*
 
   pypi-publish:
-    needs: [build-rust-wheels, build-sdist-and-pure-fallback]
+    needs: [build-linux-wheels, build-macos-windows-wheels, build-sdist-and-pure-fallback]
     runs-on: ubuntu-latest
     environment:
       name: pypi

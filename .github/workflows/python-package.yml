@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: python-pkg-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-n-test:
     runs-on: ubuntu-latest
@@ -26,7 +30,7 @@ jobs:
     - name: Install build tools and build package
       run: |
         python -m pip install --upgrade pip maturin twine
-        maturin build --release --out dist
+        maturin build --release --interpreter "$(which python)" --out dist
         maturin sdist --out dist
 
     - name: Verify package build artifact
