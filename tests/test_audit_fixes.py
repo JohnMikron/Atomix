@@ -110,20 +110,30 @@ class TestRefWeakValueNoMemoryLeak(unittest.TestCase):
         reset_stm()
 
     def test_unused_refs_are_garbage_collected(self) -> None:
+        import weakref
+
         coord = TransactionCoordinator()
+        self.assertIsInstance(coord._refs, weakref.WeakValueDictionary)
         baseline = len(coord._refs)
+        weak_refs = []
 
         def create_ephemeral_refs() -> None:
             refs = [Ref(i) for i in range(200)]
+            weak_refs.extend(weakref.ref(r) for r in refs)
             self.assertGreaterEqual(len(coord._refs), baseline + 200)
             del refs
 
         create_ephemeral_refs()
-        # Free-threaded CPython uses deferred refcounting; two GC passes ensure
-        # all weakref callbacks flush deterministically.
-        gc.collect()
-        gc.collect()
-        self.assertLessEqual(len(coord._refs), baseline + 10)
+        # Allow any in-flight reaper batch to finish and flush deferred refcounts
+        for _ in range(5):
+            gc.collect()
+            if all(w() is None for w in weak_refs):
+                break
+            import time
+
+            time.sleep(0.01)
+        alive = sum(1 for w in weak_refs if w() is not None)
+        self.assertEqual(alive, 0, f"{alive} ephemeral Refs were not garbage collected")
 
 
 class TestDeferredIOAndOnCommit(unittest.TestCase):

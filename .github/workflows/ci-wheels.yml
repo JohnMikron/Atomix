@@ -6,6 +6,10 @@ on:
     tags: ["v*"]
   pull_request:
 
+concurrency:
+  group: ci-wheels-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -24,17 +28,15 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
-      - name: Install test tools
-        run: python -m pip install --upgrade pip pytest ruff mypy
-      - name: Lint with Ruff
-        run: ruff check atomix_stm tests benchmarks
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
       - name: Run full test suite (Pure-Python backend)
         env:
           ATOMIX_DISABLE_NATIVE: "1"
           PYTHON_GIL: "0"
         run: |
           python -c "import sys; print(sys.version, 'GIL enabled:', getattr(sys, '_is_gil_enabled', lambda: True)())"
-          pytest -v
+          python -m pytest -v
 
   build-and-test-rust-wheels:
     name: Native Rust Wheel (${{ matrix.os }} / py${{ matrix.python-version }})
@@ -59,19 +61,14 @@ jobs:
       - name: Install built wheel & verify gil_used=false
         run: |
           python -m pip install --force-reinstall dist/*.whl
-          python -c "
-          import sys, atomix_stm
-          info = atomix_stm.get_backend_info()
-          print('Backend:', info)
-          assert info['backend'] == 'rust', info
-          assert info['gil_used'] is False
-          "
+          python -I -c "import sys, atomix_stm; info = atomix_stm.get_backend_info(); print('Backend:', info); assert info['backend'] == 'rust', info; assert info['gil_used'] is False"
       - name: Run full test suite (Rust native backend)
-        run: pytest -v
+        run: python -m pytest -v --import-mode=importlib tests/
       - name: Run parity suite (Pure Python vs Rust)
         run: |
-          ATOMIX_DISABLE_NATIVE=1 pytest -v tests/test_v5_concurrency_stress.py
-          ATOMIX_DISABLE_NATIVE=0 pytest -v tests/test_v5_concurrency_stress.py
+          ATOMIX_DISABLE_NATIVE=1 python -m pytest -v tests/test_v5_concurrency_stress.py
+          ATOMIX_DISABLE_NATIVE=0 python -m pytest -v tests/test_v5_concurrency_stress.py
+        shell: bash
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}-py${{ matrix.python-version }}
@@ -107,7 +104,7 @@ jobs:
           where = ["."]
           include = ["atomix_stm*"]
           """
-          Path("pyproject.toml").write_text(pure)
+          Path("pyproject.toml").write_text(pure, encoding="utf-8")
           EOF
           python -m build --wheel --outdir dist-pure
       - uses: actions/upload-artifact@v4

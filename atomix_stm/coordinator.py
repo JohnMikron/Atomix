@@ -470,6 +470,10 @@ class STMReaper(threading.Thread):
                     if i > 0 and i % (self.batch_size * 2) == 0:
                         if self._stop_event.wait(0.001):
                             return
+                # Release strong references to Refs before sleeping so GC can collect them immediately
+                refs = []
+                batch = []
+                ref = None
                 self._cleanup_count += 1
                 if self._stop_event.wait(self.interval):
                     return
