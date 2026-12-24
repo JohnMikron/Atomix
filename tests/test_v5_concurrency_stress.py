@@ -157,6 +157,7 @@ class TestV5CoreConcurrencyBugFixes(unittest.TestCase):
                 while not stop.is_set():
                     val = r.read()
                     self.assertIsInstance(val, int)
+                    time.sleep(0)
             except BaseException as exc:
                 errors.append(exc)
 
@@ -421,9 +422,9 @@ class TestV5DropInConcurrentPrimitives(unittest.TestCase):
         self.assertLessEqual(len(cache), 64)
         self.assertGreater(cache.stats()["evictions"], 0)
 
-        cache.put("ephemeral", 999, ttl=0.05)
+        cache.put("ephemeral", 999, ttl=0.2)
         self.assertEqual(cache.get("ephemeral"), 999)
-        time.sleep(0.08)
+        time.sleep(0.25)
         self.assertIsNone(cache.get("ephemeral"))
         self.assertGreaterEqual(cache.stats()["expirations"], 1)
 

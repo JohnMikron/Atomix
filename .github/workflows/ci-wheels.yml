@@ -59,7 +59,7 @@ jobs:
           python -c "import subprocess, sys; subprocess.check_call([sys.executable, '-m', 'maturin', 'build', '--release', '--interpreter', sys.executable, '--out', 'dist'])"
       - name: Install built wheel & verify gil_used=false
         run: |
-          python -m pip install --force-reinstall dist/*.whl
+          python -c "import glob, subprocess, sys; wheels = glob.glob('dist/*.whl'); assert wheels, 'No wheel built'; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--force-reinstall', *wheels])"
           python -I -c "import sys, atomix_stm; info = atomix_stm.get_backend_info(); print('Backend:', info); assert info['backend'] == 'rust', info; assert info['gil_used'] is False"
       - name: Run full test suite (Rust native backend)
         run: python -m pytest -v tests/
