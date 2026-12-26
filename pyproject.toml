@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "atomix-stm"
-version = "5.0.0"
+version = "5.0.1"
 authors = [
   { name = "JohnMikron", email = "103851570+JohnMikron@users.noreply.github.com" },
 ]
@@ -62,5 +62,7 @@ ignore = []
 [tool.mypy]
 python_version = "3.13"
 strict = false
+disallow_untyped_defs = true
+check_untyped_defs = true
 warn_unused_ignores = true
 ignore_missing_imports = true

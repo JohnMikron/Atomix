@@ -2,6 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.0.1] - 2026-12-24
+
+### Fixed
+- **P0 — Read-Only Snapshot Isolation (Torn & Non-Repeatable Reads)**:
+  - Cached read values in `Transaction._read_log` so repeated reads of the same `Ref` within a transaction always return the identical snapshot value.
+  - Added immediate conflict detection when reading a `Ref` currently locked for commit by another writer, plus non-blocking `_validate_snapshot_read()` validation for multi-Ref read-only commits so cross-Ref torn reads are impossible while future commits (`> snapshot_version`) never cause false aborts.
+- **P1 — `ConcurrentDict.update_atomic()` TOCTOU Race & `get_or_insert()` Safety**:
+  - Added `missing_sentinel` parameter to Rust `NativeConcurrentDict.compute()` and passed `_MISSING` from `ConcurrentDict.update_atomic()`, eliminating the unsynchronized `key not in self` check and accurately distinguishing absent keys from keys mapped to `None`.
+  - Fixed `ConcurrentDict.get_or_insert()` retry loop so concurrent `pop()` races can never raise a spurious `KeyError`.
+- **P1 — `AsyncSTMChannel` Lost Wakeups on Cancellation / Timeout**:
+  - Added wakeup cascade in `_wake_getters()` / `_wake_putters()` and `send()` / `receive()` `finally:` blocks so cancelling or timing out one waiter automatically forwards the notification to the next waiting task.
+- **P1 — `NativeTransientHashMap` Lost-Update Race (`rust/src/hamt.rs`)**:
+  - Added `Arc::ptr_eq` CAS retry loop in `NativeTransientHashMap.assoc()` and `dissoc()` so concurrent mutations cannot silently lose updates or corrupt `size`.
+  - Preserved original key identity on equal-key updates (matching Python `dict` semantics) in both Rust `hamt.rs` and Python `PersistentHashMap`, and collapsed single-leaf `Branch` nodes back into `Leaf` in `HamtNode::dissoc()`.
+- **P2 — Telemetry Accuracy (`stats["throughput"]` & Read-Only Commits)**:
+  - Fixed `ContentionManager.get_throughput()` to measure actual **commits/sec** (including lock-free thread-local commit timestamps) instead of conflicts/sec.
+  - Fixed `TransactionCoordinator.get_stats()` so `total_commits` and `commits` accurately include read-only transactions.
+- **P2 — `STMReaper` Premature Eviction of Long-Running Snapshots**:
+  - Stored per-transaction snapshot deadlines honoring each transaction's configured `timeout` (+30s grace) instead of a hardcoded 60s reaper timeout.
+- **P2 — `ThreadSafeLRUCache` TTL, Singleflight & Membership Hardening**:
+  - Purged expired entries inside a shard **before** evicting any live entry on capacity overflow (recording `_expirations` accurately instead of `_evictions`).
+  - Added per-key singleflight coalescing in `get_or_compute()` to prevent cache stampedes under concurrent misses, made `__contains__()` pure read-only (no LRU mutation or hit/miss stat inflation), added `ttl <= 0` validation to `put()` and `get_or_compute()`, and excluded expired entries from `__len__()`.
+- **P2 — Release Matrix & CI Hardening (`.github/workflows/publish.yml`, `ci-wheels.yml`)**:
+  - Added native **Linux ARM64 (`aarch64` / `ubuntu-24.04-arm`)** wheels for `3.13`, `3.13t`, `3.14`, `3.14t` (AWS Graviton & Apple Silicon Docker).
+  - Removed hardcoded `"5.0.0"` version in pure-Python fallback wheel builders (now dynamically read via `tomllib`).
+  - Increased macOS wheel timeout to 30 minutes, removed `continue-on-error: true` so releases never silently omit `cp313t` macOS ARM64 wheels, and added per-wheel isolated (`python -I -m pytest`) smoke + test gates before PyPI upload.
+- **P2 — `run_concurrent()` Exception Propagation**:
+  - `run_concurrent()` now propagates task exceptions instead of silently swallowing them and returning `None`.
+- **P3 — Concurrency, Primitives, API & Cleanups**:
+  - Added async owner-task guard in `Transaction` to prevent child tasks spawned via `asyncio.create_task()` inside `@async_atomically` from silently mutating the parent transaction, added OS thread-ID ownership guard in `_get_current_transaction()` to protect against Python 3.14t's default `thread_inherit_context=1` `ContextVar` inheritance into spawned `threading.Thread`s, and removed unused `_tx_context` in `versioning.py`.
+  - Switched `STMVar.binding()` to `contextvars.ContextVar` for proper `asyncio.Task` isolation.
+  - Guaranteed strict per-agent FIFO execution order in `STMAgent`, automatically recreated `_agent_pool` if previously shut down, and raised `TimeoutException` when `STMAgent.await_value(timeout)` expires with pending actions.
+  - Fixed `get_snapshot_at()` to check the current committed `(ref._version, ref._value)` first, `get_history(ref, limit=0)` to return `[]`, and nested `transaction()` to call `_check_active()`.
+  - Preserved `_json_encoder` across `PersistentHashMap.assoc()`/`dissoc()` and `PersistentVector.pop()`.
+  - Fixed `RWLock` timeout reset on spurious wakeups, moved pure-Python `SeqLock.cas()`/`cas_value()` `__eq__` evaluation outside `_write_lock`, and avoided allocating unused Python locks / `AtomicCounter` when the Rust backend is active.
+  - Added bounded retry caps + `yield_now()` backoff to `NativeConcurrentDict` (`set`, `put_if_absent`, `compare_and_swap`, `pop`, `compute`).
+  - Separated `extension_gil_used` from `runtime_gil_enabled` (`sys._is_gil_enabled()`) in `get_backend_info()`, exported `FastPersistentHashMap` / `FastTransientHashMap` from `atomix_stm.core`, removed dead coordinator attributes, and tightened `mypy` settings in `pyproject.toml`.
+
 ## [5.0.0] - 2026-12-24
 
 ### Added

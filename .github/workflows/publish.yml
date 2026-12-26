@@ -10,11 +10,12 @@ permissions:
 
 jobs:
   build-linux-wheels:
-    name: Build Linux Wheel (ubuntu-latest / py${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: Build Linux Wheel (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
         python-version: ["3.13", "3.13t", "3.14", "3.14t"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -26,12 +27,17 @@ jobs:
           allow-prereleases: true
       - name: Build manylinux_2_28 wheel with maturin[zig]
         run: |
-          python -m pip install --upgrade pip "maturin[zig]"
+          python -m pip install --upgrade pip "maturin[zig]" pytest
           python -c "import subprocess, sys; subprocess.check_call([sys.executable, '-m', 'maturin', 'build', '--release', '--zig', '--compatibility', 'manylinux_2_28', '--interpreter', sys.executable, '--out', 'dist'])"
+      - name: Smoke-test built Linux wheel
+        run: |
+          python -c "import glob, subprocess, sys; wheels = glob.glob('dist/*.whl'); assert wheels; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--force-reinstall', *wheels])"
+          python -I -c "import atomix_stm; info = atomix_stm.get_backend_info(); assert info['backend'] == 'rust' and info['extension_gil_used'] is False, info"
+          python -I -m pytest -q tests/test_v5_concurrency_stress.py tests/test_v5_0_1_fixes.py
       - name: Upload Linux wheel
         uses: actions/upload-artifact@v4
         with:
-          name: wheel-linux-py${{ matrix.python-version }}
+          name: wheel-linux-${{ matrix.os }}-py${{ matrix.python-version }}
           path: dist/*.whl
 
   build-windows-wheels:
@@ -51,8 +57,13 @@ jobs:
           allow-prereleases: true
       - name: Build Windows wheel with maturin
         run: |
-          python -m pip install --upgrade pip maturin
+          python -m pip install --upgrade pip maturin pytest
           python -c "import subprocess, sys; subprocess.check_call([sys.executable, '-m', 'maturin', 'build', '--release', '--interpreter', sys.executable, '--out', 'dist'])"
+      - name: Smoke-test built Windows wheel
+        run: |
+          python -c "import glob, subprocess, sys; wheels = glob.glob('dist/*.whl'); assert wheels; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--force-reinstall', *wheels])"
+          python -I -c "import atomix_stm; info = atomix_stm.get_backend_info(); assert info['backend'] == 'rust' and info['extension_gil_used'] is False, info"
+          python -I -m pytest -q tests/test_v5_concurrency_stress.py tests/test_v5_0_1_fixes.py
       - name: Upload Windows wheel
         uses: actions/upload-artifact@v4
         with:
@@ -62,8 +73,7 @@ jobs:
   build-macos-wheels:
     name: Build macOS Wheel (macos-latest / py${{ matrix.python-version }})
     runs-on: macos-latest
-    continue-on-error: true
-    timeout-minutes: 15
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -78,8 +88,13 @@ jobs:
           allow-prereleases: true
       - name: Build macOS wheel with maturin
         run: |
-          python -m pip install --upgrade pip maturin
+          python -m pip install --upgrade pip maturin pytest
           python -c "import subprocess, sys; subprocess.check_call([sys.executable, '-m', 'maturin', 'build', '--release', '--interpreter', sys.executable, '--out', 'dist'])"
+      - name: Smoke-test built macOS wheel
+        run: |
+          python -c "import glob, subprocess, sys; wheels = glob.glob('dist/*.whl'); assert wheels; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--force-reinstall', *wheels])"
+          python -I -c "import atomix_stm; info = atomix_stm.get_backend_info(); assert info['backend'] == 'rust' and info['extension_gil_used'] is False, info"
+          python -I -m pytest -q tests/test_v5_concurrency_stress.py tests/test_v5_0_1_fixes.py
       - name: Upload macOS wheel
         uses: actions/upload-artifact@v4
         with:
@@ -102,25 +117,25 @@ jobs:
       - name: Build universal py3-none-any fallback wheel
         run: |
           python - <<'EOF'
+          import re
+          import tomllib
           from pathlib import Path
-          pure = """[build-system]
-          requires = ["setuptools>=61.0", "wheel"]
-          build-backend = "setuptools.build_meta"
-
-          [project]
-          name = "atomix-stm"
-          version = "5.0.0"
-          description = "Atomix: Software Transactional Memory & Free-Threading Concurrency Primitives for Python 3.13+/3.14+"
-          readme = "README.md"
-          license = "MIT"
-          requires-python = ">=3.13"
-          dependencies = []
-
-          [tool.setuptools.packages.find]
-          where = ["."]
-          include = ["atomix_stm*"]
-          """
-          Path("pyproject.toml").write_text(pure, encoding="utf-8")
+          text = Path("pyproject.toml").read_text(encoding="utf-8")
+          text = re.sub(
+              r"\[build-system\].*?(?=\[project\])",
+              '[build-system]\nrequires = ["setuptools>=61.0", "wheel"]\nbuild-backend = "setuptools.build_meta"\n\n',
+              text,
+              count=1,
+              flags=re.S,
+          )
+          text = re.sub(r"\[tool\.maturin\].*?(?=\[tool\.|\Z)", "", text, flags=re.S)
+          text += '\n[tool.setuptools.packages.find]\nwhere = ["."]\ninclude = ["atomix_stm*"]\n'
+          # Verify valid TOML and preserved metadata
+          parsed = tomllib.loads(text)
+          assert parsed["project"]["authors"], "Missing authors"
+          assert parsed["project"]["classifiers"], "Missing classifiers"
+          assert parsed["project"]["urls"], "Missing urls"
+          Path("pyproject.toml").write_text(text, encoding="utf-8")
           EOF
           python -m build --wheel --outdir dist
           python -m twine check dist/*
@@ -132,7 +147,6 @@ jobs:
 
   pypi-publish:
     needs: [build-linux-wheels, build-windows-wheels, build-macos-wheels, build-sdist-and-pure-fallback]
-    if: ${{ !cancelled() && needs.build-linux-wheels.result == 'success' && needs.build-windows-wheels.result == 'success' && needs.build-sdist-and-pure-fallback.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: pypi

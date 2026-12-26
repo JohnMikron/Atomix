@@ -1,4 +1,4 @@
-"""Compatibility shim for Atomix v5.0.0.
+"""Compatibility shim for Atomix v5.0.1.
 
 Exposes the primary STM types, functions, exception classes, utility managers,
 and v5.0 free-threading/asyncio primitives to preserve 100% backward compatibility.
@@ -6,7 +6,13 @@ Writes serialize on a single coordinator lock (commit_lock) during commit or exe
 concurrently via fine-grained TL2 ordered locking.
 """
 
-from ._backend import HAS_NATIVE, BACKEND_NAME, get_backend_info
+from ._backend import (
+    HAS_NATIVE,
+    BACKEND_NAME,
+    get_backend_info,
+    NativePersistentHashMap,
+    NativeTransientHashMap,
+)
 from .exceptions import (
     STMException,
     RetryException,
@@ -78,7 +84,18 @@ from .api import (
     savepoint,
 )
 
-__version__ = "5.0.0"
+FastPersistentHashMap = (
+    NativePersistentHashMap
+    if (HAS_NATIVE and NativePersistentHashMap is not None)
+    else PersistentHashMap
+)
+FastTransientHashMap = (
+    NativeTransientHashMap
+    if (HAS_NATIVE and NativeTransientHashMap is not None)
+    else TransientHashMap
+)
+
+__version__ = "5.0.1"
 
 __all__ = [
     "HAS_NATIVE",
@@ -124,6 +141,8 @@ __all__ = [
     "PersistentHashMap",
     "TransientVector",
     "TransientHashMap",
+    "FastPersistentHashMap",
+    "FastTransientHashMap",
     "Snapshot",
     # Operations
     "retry",

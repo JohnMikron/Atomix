@@ -88,7 +88,7 @@ FastTransientHashMap = (
     else TransientHashMap
 )
 
-__version__ = "5.0.0"
+__version__ = "5.0.1"
 __author__ = "John Mikron"
 __license__ = "MIT"
 

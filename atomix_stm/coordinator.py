@@ -103,12 +103,13 @@ class _ThreadLocalStats:
 
 
 class _ThreadLocalContentionStats:
-    """Zero-lock per-thread uncontended commit counter."""
+    """Zero-lock per-thread uncontended commit counter and bounded commit timestamp window."""
 
-    __slots__ = ("commits",)
+    __slots__ = ("commits", "commit_times")
 
     def __init__(self) -> None:
         self.commits: int = 0
+        self.commit_times: Deque[float] = deque(maxlen=256)
 
 
 class ContentionManager:
@@ -133,6 +134,7 @@ class ContentionManager:
         self._total_retries = 0
         self._total_commits = 0
         self._history_window: Deque[float] = deque(maxlen=1000)
+        self._commit_window: Deque[float] = deque(maxlen=2000)
         self._max_history = 1000
         self._last_throughput = 0.0
         self._tls = threading.local()
@@ -173,12 +175,16 @@ class ContentionManager:
         return float(min(backoff + jitter, self._max_backoff))
 
     def record_success(self, ref_ids: Set[int]) -> None:
+        now = time.time()
         # Fast path: zero lock acquisitions when there is no active contention.
         if not self._global_contention and not self._contention_scores:
-            self._get_tls().commits += 1
+            tls = self._get_tls()
+            tls.commits += 1
+            tls.commit_times.append(now)
             return
         with self._contention_lock:
             self._total_commits += 1
+            self._commit_window.append(now)
             if self._global_contention > 0:
                 self._global_contention -= 1
             for ref_id in ref_ids:
@@ -200,15 +206,25 @@ class ContentionManager:
             return min(1.0, self._total_retries / total)
 
     def get_throughput(self, window_seconds: Optional[float] = None) -> float:
+        """Return observed commit throughput (commits/second) over the sliding window."""
         window = window_seconds or self._throughput_window
+        if window <= 0:
+            return 0.0
+        cutoff = time.time() - window
+        count = 0
         with self._contention_lock:
-            if not self._history_window:
-                return 0.0
-            cutoff = time.time() - window
-            recent = [t for t in self._history_window if t > cutoff]
-            throughput = len(recent) / window if window > 0 else 0.0
-            self._last_throughput = throughput
-            return throughput
+            for t in self._commit_window:
+                if t > cutoff:
+                    count += 1
+        with self._tls_lock:
+            for s in self._tls_list:
+                # Snapshot deque to iterate safely alongside concurrent appends
+                for t in tuple(s.commit_times):
+                    if t > cutoff:
+                        count += 1
+        throughput = count / window
+        self._last_throughput = throughput
+        return throughput
 
     def should_yield(self, tx_id: int, ref_id: int) -> bool:
         if not self._enable_priority:
@@ -251,10 +267,12 @@ class ContentionManager:
             self._total_retries = 0
             self._total_commits = 0
             self._history_window.clear()
+            self._commit_window.clear()
             self._last_throughput = 0.0
         with self._tls_lock:
             for s in self._tls_list:
                 s.commits = 0
+                s.commit_times.clear()
 
 
 class HistoryManager:
@@ -284,9 +302,9 @@ class HistoryManager:
         # Retained attribute for backward compatibility with direct inspection
         self._active_snapshots: Dict[int, Tuple[VersionStamp, float]] = {}
         self._snapshots_lock = threading.RLock()
-        # 64-way sharded snapshot table + per-shard minimum logical time vector
+        # 64-way sharded snapshot table: tx_id -> (version, start_time, deadline)
         self._snapshot_shards: Tuple[
-            Tuple[threading.Lock, Dict[int, Tuple[VersionStamp, float]]], ...
+            Tuple[threading.Lock, Dict[int, Tuple[VersionStamp, float, float]]], ...
         ] = tuple((threading.Lock(), {}) for _ in range(_NUM_SHARDS))
         self._shard_mins: List[int] = [_INF_LOGICAL_TIME] * _NUM_SHARDS
         self._access_patterns: Dict[int, Deque[float]] = {}
@@ -295,12 +313,18 @@ class HistoryManager:
         self._snapshots_removed = 0
         self._memory_pressure_events = 0
 
-    def register_snapshot(self, tx_id: int, version: VersionStamp) -> None:
+    def register_snapshot(
+        self, tx_id: int, version: VersionStamp, timeout: Optional[float] = None
+    ) -> None:
         idx = tx_id & _SHARD_MASK
         lock, shard = self._snapshot_shards[idx]
         lt = version.logical_time
+        now = time.time()
+        # Honor each transaction's configured timeout (+30s grace) so legitimate
+        # long-running transactions are never prematurely reaped.
+        effective_ttl = max(timeout if timeout is not None else 60.0, 60.0) + 30.0
         with lock:
-            shard[tx_id] = (version, time.time())
+            shard[tx_id] = (version, now, now + effective_ttl)
             if lt < self._shard_mins[idx]:
                 self._shard_mins[idx] = lt
 
@@ -314,7 +338,7 @@ class HistoryManager:
                     self._shard_mins[idx] = _INF_LOGICAL_TIME
                 elif removed[0].logical_time <= self._shard_mins[idx]:
                     self._shard_mins[idx] = min(
-                        v.logical_time for v, _ in shard.values()
+                        v.logical_time for v, _, _ in shard.values()
                     )
 
     def get_retention_bound(self) -> int:
@@ -334,13 +358,14 @@ class HistoryManager:
     def compute_max_history(self, ref_id: int) -> int:
         base = self._default_max
         with self._patterns_lock:
-            accesses = self._access_patterns.get(ref_id)
-            if accesses and len(accesses) > 10:
-                elapsed = time.time() - accesses[0]
-                if elapsed > 0:
-                    recent_rate = len(accesses) / elapsed
-                    if recent_rate > self._access_threshold:
-                        base = int(base * 1.5)
+            raw_accesses = self._access_patterns.get(ref_id)
+            accesses = tuple(raw_accesses) if raw_accesses is not None else ()
+        if len(accesses) > 10:
+            elapsed = time.time() - accesses[0]
+            if elapsed > 0:
+                recent_rate = len(accesses) / elapsed
+                if recent_rate > self._access_threshold:
+                    base = int(base * 1.5)
         if self._psutil_available:
             try:
                 import psutil
@@ -371,33 +396,42 @@ class HistoryManager:
         with self._patterns_lock:
             self._access_patterns.pop(ref_id, None)
 
-    def cleanup_stale_snapshots(self, timeout: float = 300.0) -> int:
+    def cleanup_stale_snapshots(self, timeout: Optional[float] = None) -> int:
         current_time = time.time()
         removed = 0
         for idx, (lock, shard) in enumerate(self._snapshot_shards):
             with lock:
                 if not shard:
                     continue
-                stale = [
-                    tx_id
-                    for tx_id, (_, start_time) in shard.items()
-                    if current_time - start_time > timeout
-                ]
+                if timeout is not None:
+                    stale = [
+                        tx_id
+                        for tx_id, (_, start_time, deadline) in shard.items()
+                        if current_time - start_time > timeout
+                        and current_time > deadline
+                    ]
+                else:
+                    stale = [
+                        tx_id
+                        for tx_id, (_, _, deadline) in shard.items()
+                        if current_time > deadline
+                    ]
                 if stale:
                     for tx_id in stale:
                         shard.pop(tx_id, None)
                         removed += 1
                     self._shard_mins[idx] = (
-                        min(v.logical_time for v, _ in shard.values())
+                        min(v.logical_time for v, _, _ in shard.values())
                         if shard
                         else _INF_LOGICAL_TIME
                     )
         if self._active_snapshots:
+            legacy_timeout = timeout if timeout is not None else 300.0
             with self._snapshots_lock:
                 stale_legacy = [
                     tx_id
                     for tx_id, (_, start_time) in self._active_snapshots.items()
-                    if current_time - start_time > timeout
+                    if current_time - start_time > legacy_timeout
                 ]
                 for tx_id in stale_legacy:
                     self._active_snapshots.pop(tx_id, None)
@@ -457,7 +491,7 @@ class STMReaper(threading.Thread):
         _safe_log_info("STM Reaper started")
         while not self._stop_event.is_set():
             try:
-                self.coordinator.history.cleanup_stale_snapshots(timeout=60.0)
+                self.coordinator.history.cleanup_stale_snapshots()
                 refs = self.coordinator.get_refs_snapshot()
                 retention_bound = self.coordinator.history.get_retention_bound()
                 for i in range(0, len(refs), self.batch_size):
@@ -525,19 +559,14 @@ class TransactionCoordinator:
             weakref.WeakValueDictionary()
         )
         self._refs_lock = threading.RLock()
-        self._active_txs: Dict[int, Any] = {}
-        self._txs_lock = threading.RLock()
         self._tx_shards: Tuple[Tuple[threading.Lock, Dict[int, Any]], ...] = tuple(
             (threading.Lock(), {}) for _ in range(_NUM_SHARDS)
         )
         self._current_epoch = 0
-        self._epoch_lock = threading.Lock()
         self._contention_manager = ContentionManager()
         self._history_manager = HistoryManager()
         self._commit_lock = threading.RLock()
         self._use_fine_grained_commits = True
-        self._latencies: Deque[float] = deque(maxlen=2000)
-        self._latency_lock = threading.RLock()
         self._reaper = STMReaper(self, interval=5.0)
         self._reaper.start()
         atexit.register(self._reaper.stop)
@@ -571,8 +600,6 @@ class TransactionCoordinator:
             self._current_epoch = 0
             with self._refs_lock:
                 self._refs.clear()
-            with self._txs_lock:
-                self._active_txs.clear()
             for lock, shard in self._tx_shards:
                 with lock:
                     shard.clear()
@@ -586,8 +613,6 @@ class TransactionCoordinator:
             with self._tls_stats_lock:
                 for s in self._tls_stats_list:
                     s.reset()
-            with self._latency_lock:
-                self._latencies.clear()
             self._contention_manager.reset()
             self._history_manager.reset()
             if hasattr(self, "_reaper"):
@@ -663,7 +688,10 @@ class TransactionCoordinator:
         lock, shard = self._tx_shards[idx]
         with lock:
             shard[tx.id] = tx
-        self._history_manager.register_snapshot(tx.id, tx.snapshot_version)
+        tx_timeout = getattr(tx, "_timeout", None)
+        self._history_manager.register_snapshot(
+            tx.id, tx.snapshot_version, timeout=tx_timeout
+        )
 
     def unregister_transaction(self, tx_id: int) -> None:
         idx = tx_id & _SHARD_MASK
@@ -728,10 +756,6 @@ class TransactionCoordinator:
             stats: Dict[str, Any] = dict(self._stats)
 
         all_latencies: List[float] = []
-        with self._latency_lock:
-            if self._latencies:
-                all_latencies.extend(self._latencies)
-
         with self._tls_stats_lock:
             for s in self._tls_stats_list:
                 stats["total_transactions"] += s.transactions
@@ -741,7 +765,10 @@ class TransactionCoordinator:
                 if s.latencies:
                     all_latencies.extend(s.latencies)
 
+        # Preserve authoritative total_commits (includes both read-only & read-write commits).
+        authoritative_commits = stats["total_commits"]
         stats.update(self._contention_manager.get_metrics())
+        stats["total_commits"] = max(authoritative_commits, stats["total_commits"])
         stats.update(self._history_manager.get_stats())
 
         active_count = 0

@@ -45,6 +45,7 @@ def transaction(
     coordinator = TransactionCoordinator()
     old_tx = _get_current_transaction()
     if old_tx:
+        old_tx._check_active()
         yield old_tx
         return
 
@@ -286,6 +287,8 @@ class Snapshot(Generic[T]):
 
 def get_history(ref: Ref[T], limit: int = 10) -> List[Snapshot[T]]:
     """Get ref history."""
+    if limit <= 0:
+        return []
     with ref._lock:
         return [
             Snapshot(
@@ -299,8 +302,15 @@ def get_history(ref: Ref[T], limit: int = 10) -> List[Snapshot[T]]:
 
 
 def get_snapshot_at(ref: Ref[T], logical_time: int) -> Optional[Snapshot[T]]:
-    """Get snapshot at logical time."""
+    """Get snapshot at logical time (checking current committed version first)."""
     with ref._lock:
+        if ref._version.logical_time <= logical_time:
+            return Snapshot(
+                ref_id=ref._identity.id,
+                version=ref._version,
+                value=ref._value,
+                timestamp=ref._version.physical_time,
+            )
         for version, value in reversed(ref._history):
             if version.logical_time <= logical_time:
                 return Snapshot(
@@ -315,25 +325,34 @@ def get_snapshot_at(ref: Ref[T], logical_time: int) -> Optional[Snapshot[T]]:
 def run_concurrent(
     funcs: List[Callable[[], R]], max_workers: Optional[int] = None
 ) -> List[R]:
-    """Run functions concurrently."""
+    """Run functions concurrently and propagate any task exception."""
     import concurrent.futures
 
+    if not funcs:
+        return []
     max_workers = max_workers or len(funcs)
-    results = [None] * len(funcs)
+    results: List[Any] = [None] * len(funcs)
+    first_exc: Optional[Exception] = None
 
-    def run_one(idx: int, func: Callable[[], R]) -> Tuple[int, R, Optional[Exception]]:
+    def run_one(
+        idx: int, func: Callable[[], R]
+    ) -> Tuple[int, Any, Optional[Exception]]:
         try:
             return idx, func(), None
         except Exception as e:
-            return idx, None, e  # type: ignore
+            return idx, None, e
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [executor.submit(run_one, i, f) for i, f in enumerate(funcs)]
 
         for future in concurrent.futures.as_completed(futures):
             idx, result, exc = future.result()
-            results[idx] = result  # type: ignore
-            if exc:
+            results[idx] = result
+            if exc is not None:
                 logger.error(f"Task {idx} failed: {exc}")
+                if first_exc is None:
+                    first_exc = exc
 
-    return results  # type: ignore
+    if first_exc is not None:
+        raise first_exc
+    return cast(List[R], results)

@@ -54,9 +54,9 @@ class AtomicInt:
     """
     Thread-safe 64-bit signed atomic integer.
 
-    Uses hardware `AtomicI64` (`Ordering::AcqRel` / `Acquire` / `Release`) when
-    the Rust backend is loaded, and a per-instance `threading.Lock` fallback
-    in pure Python.
+    Uses hardware `AtomicI64` (`Ordering::AcqRel` / `Acquire` / `Release`) with
+    64-bit two's-complement wrapping arithmetic when the Rust backend is loaded,
+    and a per-instance `threading.Lock` fallback in pure Python.
     """
 
     __slots__ = ("_native", "_lock", "_value")
@@ -67,12 +67,15 @@ class AtomicInt:
             if (HAS_NATIVE and _NativeAtomicInt is not None)
             else None
         )
-        self._lock = threading.Lock()
+        self._lock: Optional[threading.Lock] = (
+            None if self._native is not None else threading.Lock()
+        )
         self._value = int(initial)
 
     def get(self) -> int:
         if self._native is not None:
             return int(self._native.get())
+        assert self._lock is not None
         with self._lock:
             return self._value
 
@@ -80,6 +83,7 @@ class AtomicInt:
         if self._native is not None:
             self._native.set(int(value))
             return
+        assert self._lock is not None
         with self._lock:
             self._value = int(value)
 
@@ -94,6 +98,7 @@ class AtomicInt:
     def get_and_set(self, value: int) -> int:
         if self._native is not None:
             return int(self._native.get_and_set(int(value)))
+        assert self._lock is not None
         with self._lock:
             old = self._value
             self._value = int(value)
@@ -102,6 +107,7 @@ class AtomicInt:
     def inc(self, delta: int = 1) -> int:
         if self._native is not None:
             return int(self._native.inc(int(delta)))
+        assert self._lock is not None
         with self._lock:
             self._value += int(delta)
             return self._value
@@ -109,6 +115,7 @@ class AtomicInt:
     def dec(self, delta: int = 1) -> int:
         if self._native is not None:
             return int(self._native.dec(int(delta)))
+        assert self._lock is not None
         with self._lock:
             self._value -= int(delta)
             return self._value
@@ -116,6 +123,7 @@ class AtomicInt:
     def add_and_get(self, delta: int) -> int:
         if self._native is not None:
             return int(self._native.add_and_get(int(delta)))
+        assert self._lock is not None
         with self._lock:
             self._value += int(delta)
             return self._value
@@ -123,6 +131,7 @@ class AtomicInt:
     def get_and_add(self, delta: int) -> int:
         if self._native is not None:
             return int(self._native.get_and_add(int(delta)))
+        assert self._lock is not None
         with self._lock:
             old = self._value
             self._value += int(delta)
@@ -131,6 +140,7 @@ class AtomicInt:
     def compare_and_swap(self, expected: int, new_value: int) -> bool:
         if self._native is not None:
             return bool(self._native.compare_and_swap(int(expected), int(new_value)))
+        assert self._lock is not None
         with self._lock:
             if self._value == expected:
                 self._value = int(new_value)
@@ -140,6 +150,7 @@ class AtomicInt:
     def fetch_max(self, value: int) -> int:
         if self._native is not None:
             return int(self._native.fetch_max(int(value)))
+        assert self._lock is not None
         with self._lock:
             old = self._value
             if value > old:
@@ -149,6 +160,7 @@ class AtomicInt:
     def fetch_min(self, value: int) -> int:
         if self._native is not None:
             return int(self._native.fetch_min(int(value)))
+        assert self._lock is not None
         with self._lock:
             old = self._value
             if value < old:
@@ -190,12 +202,15 @@ class AtomicBool:
             if (HAS_NATIVE and _NativeAtomicBool is not None)
             else None
         )
-        self._lock = threading.Lock()
+        self._lock: Optional[threading.Lock] = (
+            None if self._native is not None else threading.Lock()
+        )
         self._value = bool(initial)
 
     def get(self) -> bool:
         if self._native is not None:
             return bool(self._native.get())
+        assert self._lock is not None
         with self._lock:
             return self._value
 
@@ -203,6 +218,7 @@ class AtomicBool:
         if self._native is not None:
             self._native.set(bool(value))
             return
+        assert self._lock is not None
         with self._lock:
             self._value = bool(value)
 
@@ -217,6 +233,7 @@ class AtomicBool:
     def swap(self, value: bool) -> bool:
         if self._native is not None:
             return bool(self._native.swap(bool(value)))
+        assert self._lock is not None
         with self._lock:
             old = self._value
             self._value = bool(value)
@@ -225,6 +242,7 @@ class AtomicBool:
     def compare_and_swap(self, expected: bool, new_value: bool) -> bool:
         if self._native is not None:
             return bool(self._native.compare_and_swap(bool(expected), bool(new_value)))
+        assert self._lock is not None
         with self._lock:
             if self._value is bool(expected):
                 self._value = bool(new_value)
@@ -235,6 +253,7 @@ class AtomicBool:
         """Atomically invert the boolean and return the NEW value."""
         if self._native is not None:
             return bool(self._native.toggle())
+        assert self._lock is not None
         with self._lock:
             self._value = not self._value
             return self._value
@@ -253,8 +272,9 @@ class ConcurrentDict(MutableMapping[K, V]):
     - Backed by `NativeConcurrentDict` (cache-line padded Rust shards with
       deadlock-free out-of-lock `__eq__` / callbacks) when `_native` is installed.
     - Pure-Python fallback uses `num_shards` independent striped locks and dicts.
-    - Iteration (`__iter__`, `keys`, `values`, `items`) operates over a point-in-time
-      snapshot and never raises `RuntimeError: dictionary changed size during iteration`.
+    - Iteration (`__iter__`, `keys`, `values`, `items`) and `snapshot()` collect a
+      per-shard weakly-consistent copy (acquiring one shard lock at a time) and
+      never raise `RuntimeError: dictionary changed size during iteration`.
     """
 
     __slots__ = ("_native", "_shards", "_shard_mask", "_num_shards", "_size")
@@ -269,14 +289,15 @@ class ConcurrentDict(MutableMapping[K, V]):
             raise ValueError("num_shards must be a positive power of two")
         self._num_shards = num_shards
         self._shard_mask = num_shards - 1
-        self._size = AtomicCounter(0)
 
         if HAS_NATIVE and _NativeConcurrentDict is not None:
             self._native: Any = _NativeConcurrentDict(num_shards)
             self._shards: Tuple[Tuple[threading.Lock, Dict[K, V]], ...] = ()
+            self._size: Optional[AtomicCounter] = None
         else:
             self._native = None
             self._shards = tuple((threading.Lock(), {}) for _ in range(num_shards))
+            self._size = AtomicCounter(0)
 
         if initial is not None:
             if isinstance(initial, dict):
@@ -294,6 +315,7 @@ class ConcurrentDict(MutableMapping[K, V]):
     def __len__(self) -> int:
         if self._native is not None:
             return len(self._native)
+        assert self._size is not None
         return self._size.get()
 
     def __contains__(self, key: object) -> bool:
@@ -318,6 +340,7 @@ class ConcurrentDict(MutableMapping[K, V]):
             is_new = key not in bucket
             bucket[key] = value
         if is_new:
+            assert self._size is not None
             self._size.inc(1)
 
     def __delitem__(self, key: K) -> None:
@@ -327,6 +350,7 @@ class ConcurrentDict(MutableMapping[K, V]):
         lock, bucket = self._shard_for(key)
         with lock:
             del bucket[key]
+        assert self._size is not None
         self._size.dec(1)
 
     def get(self, key: K, default: Any = None) -> Any:
@@ -351,6 +375,7 @@ class ConcurrentDict(MutableMapping[K, V]):
                     raise KeyError(key)
                 return default
         if removed:
+            assert self._size is not None
             self._size.dec(1)
         return val
 
@@ -363,22 +388,27 @@ class ConcurrentDict(MutableMapping[K, V]):
             if key in bucket:
                 return False
             bucket[key] = value
+        assert self._size is not None
         self._size.inc(1)
         return True
 
     def get_or_insert(self, key: K, default: Union[V, Callable[[], V]]) -> V:
         """
         Return the existing value for `key`, or insert and return `default`
-        (if callable, `default()` is invoked to construct the value).
+        (if callable, `default()` is invoked at most once to construct the value).
+
+        Safe against concurrent `pop(key)` races (never raises spurious KeyError).
         """
         existing = self.get(key, _MISSING)
         if existing is not _MISSING:
             return cast(V, existing)
         candidate = default() if callable(default) else default
-        if self.put_if_absent(key, cast(V, candidate)):
-            return cast(V, candidate)
-        # Lost the race: return the winning value
-        return self[key]
+        while True:
+            if self.put_if_absent(key, cast(V, candidate)):
+                return cast(V, candidate)
+            existing = self.get(key, _MISSING)
+            if existing is not _MISSING:
+                return cast(V, existing)
 
     def compare_and_swap(self, key: K, expected: V, new_value: V) -> bool:
         """Atomically replace `key`'s value with `new_value` iff current value == `expected`."""
@@ -421,8 +451,10 @@ class ConcurrentDict(MutableMapping[K, V]):
                     size_delta = 1
                 out = result
         if size_delta > 0:
+            assert self._size is not None
             self._size.inc(1)
         elif size_delta < 0:
+            assert self._size is not None
             self._size.dec(1)
         return out
 
@@ -435,17 +467,20 @@ class ConcurrentDict(MutableMapping[K, V]):
         """
         Atomically transform `key`'s value via `fn(current)` and return the new value.
         If `key` is absent, uses `default` (or raises KeyError if no default provided).
+
+        Uses a distinct `_MISSING` sentinel on the Rust path so keys legitimately
+        mapped to `None` are never confused with absent keys (zero TOCTOU race).
         """
         if self._native is not None:
 
-            def _adapter(cur: Optional[V]) -> V:
-                if cur is None and key not in self:
+            def _adapter(cur: Any) -> V:
+                if cur is _MISSING:
                     if default is _MISSING:
                         raise KeyError(key)
                     return fn(cast(V, default))
                 return fn(cast(V, cur))
 
-            return cast(V, self._native.compute(key, _adapter, REMOVE))
+            return cast(V, self._native.compute(key, _adapter, REMOVE, 10000, _MISSING))
 
         lock, bucket = self._shard_for(key)
         inserted = False
@@ -460,6 +495,7 @@ class ConcurrentDict(MutableMapping[K, V]):
             new_val = fn(cur)
             bucket[key] = new_val
         if inserted:
+            assert self._size is not None
             self._size.inc(1)
         return new_val
 
@@ -473,6 +509,7 @@ class ConcurrentDict(MutableMapping[K, V]):
                 removed += len(bucket)
                 bucket.clear()
         if removed:
+            assert self._size is not None
             self._size.dec(removed)
 
     def snapshot(self) -> Dict[K, V]:
@@ -523,13 +560,15 @@ class ConcurrentDict(MutableMapping[K, V]):
 
 
 class _LRUShard(Generic[K, V]):
-    __slots__ = ("lock", "capacity", "data")
+    __slots__ = ("lock", "capacity", "data", "inflight")
 
     def __init__(self, capacity: int) -> None:
         self.lock = threading.Lock()
         self.capacity = capacity
         # key -> (value, expire_monotonic_or_none)
         self.data: OrderedDict[K, Tuple[V, Optional[float]]] = OrderedDict()
+        # key -> Event for singleflight coalescing in get_or_compute()
+        self.inflight: Dict[K, threading.Event] = {}
 
 
 class ThreadSafeLRUCache(Generic[K, V]):
@@ -610,19 +649,35 @@ class ThreadSafeLRUCache(Generic[K, V]):
             return val
 
     def put(self, key: K, value: V, *, ttl: Optional[float] = None) -> None:
+        if ttl is not None and ttl <= 0:
+            raise ValueError("ttl must be positive when specified")
         eff_ttl = ttl if ttl is not None else self._default_ttl
-        expires_at = (time.monotonic() + eff_ttl) if eff_ttl is not None else None
+        now = time.monotonic()
+        expires_at = (now + eff_ttl) if eff_ttl is not None else None
         shard = self._shard_for(key)
         evicted = False
+        expired_count = 0
         with shard.lock:
             if key in shard.data:
                 shard.data[key] = (value, expires_at)
                 shard.data.move_to_end(key)
             else:
                 if len(shard.data) >= shard.capacity:
-                    shard.data.popitem(last=False)
-                    evicted = True
+                    # Purge expired entries in this shard before evicting any live entry.
+                    expired_keys = [
+                        k
+                        for k, (_, exp) in shard.data.items()
+                        if exp is not None and now >= exp
+                    ]
+                    for k in expired_keys:
+                        del shard.data[k]
+                    expired_count = len(expired_keys)
+                    if len(shard.data) >= shard.capacity:
+                        shard.data.popitem(last=False)
+                        evicted = True
                 shard.data[key] = (value, expires_at)
+        if expired_count:
+            self._expirations.inc(expired_count)
         if evicted:
             self._evictions.inc(1)
 
@@ -633,13 +688,80 @@ class ThreadSafeLRUCache(Generic[K, V]):
         *,
         ttl: Optional[float] = None,
     ) -> V:
-        """Lookup `key`; on miss compute via `factory()` outside shard lock and cache it."""
-        found = self.get(key, _MISSING)
-        if found is not _MISSING:
-            return cast(V, found)
-        value = factory()
-        self.put(key, value, ttl=ttl)
-        return value
+        """
+        Lookup `key`; on miss coalesce concurrent callers (singleflight) so
+        `factory()` runs once outside the shard lock, preventing cache stampedes.
+        """
+        if ttl is not None and ttl <= 0:
+            raise ValueError("ttl must be positive when specified")
+        eff_ttl = ttl if ttl is not None else self._default_ttl
+        shard = self._shard_for(key)
+
+        while True:
+            now = time.monotonic()
+            wait_event: Optional[threading.Event] = None
+            lead_event: Optional[threading.Event] = None
+            expired_in_check = False
+
+            with shard.lock:
+                existing = shard.data.get(key)
+                if existing is not None:
+                    ex_val, ex_exp = existing
+                    if ex_exp is None or now < ex_exp:
+                        shard.data.move_to_end(key)
+                        self._hits.inc(1)
+                        return ex_val
+                    del shard.data[key]
+                    expired_in_check = True
+
+                wait_event = shard.inflight.get(key)
+                if wait_event is None:
+                    lead_event = threading.Event()
+                    shard.inflight[key] = lead_event
+
+            if expired_in_check:
+                self._expirations.inc(1)
+
+            if wait_event is not None:
+                wait_event.wait()
+                continue
+
+            assert lead_event is not None
+            self._misses.inc(1)
+            try:
+                value = factory()
+                now_done = time.monotonic()
+                expires_at = (now_done + eff_ttl) if eff_ttl is not None else None
+                evicted = False
+                expired_count = 0
+                with shard.lock:
+                    if key in shard.data:
+                        shard.data[key] = (value, expires_at)
+                        shard.data.move_to_end(key)
+                    else:
+                        if len(shard.data) >= shard.capacity:
+                            expired_keys = [
+                                k
+                                for k, (_, exp) in shard.data.items()
+                                if exp is not None and now_done >= exp
+                            ]
+                            for k in expired_keys:
+                                del shard.data[k]
+                            expired_count = len(expired_keys)
+                            if len(shard.data) >= shard.capacity:
+                                shard.data.popitem(last=False)
+                                evicted = True
+                        shard.data[key] = (value, expires_at)
+                if expired_count:
+                    self._expirations.inc(expired_count)
+                if evicted:
+                    self._evictions.inc(1)
+                return value
+            finally:
+                with shard.lock:
+                    if shard.inflight.get(key) is lead_event:
+                        del shard.inflight[key]
+                lead_event.set()
 
     def delete(self, key: K) -> bool:
         shard = self._shard_for(key)
@@ -683,13 +805,26 @@ class ThreadSafeLRUCache(Generic[K, V]):
             raise KeyError(key)
 
     def __contains__(self, key: object) -> bool:
-        return self.get(cast(K, key), _MISSING) is not _MISSING
+        """Pure read-only membership check (does not alter LRU order or hit/miss stats)."""
+        shard = self._shard_for(cast(K, key))
+        now = time.monotonic()
+        with shard.lock:
+            entry = shard.data.get(cast(K, key))
+            if entry is None:
+                return False
+            _, expires_at = entry
+            if expires_at is not None and now >= expires_at:
+                return False
+            return True
 
     def __len__(self) -> int:
+        now = time.monotonic()
         total = 0
         for shard in self._shards:
             with shard.lock:
-                total += len(shard.data)
+                for _, exp in shard.data.values():
+                    if exp is None or now < exp:
+                        total += 1
         return total
 
     def stats(self) -> Dict[str, Any]:

@@ -37,6 +37,17 @@ fn compute_py_hash(key: &Bound<'_, PyAny>) -> PyResult<u64> {
     Ok(key.hash()? as u64)
 }
 
+const DEFAULT_MAX_RETRIES: usize = 100_000;
+
+#[inline]
+fn backoff_spin(attempt: usize) {
+    if attempt < 8 {
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
+
 /// High-concurrency sharded hash map for Python 3.13t / 3.14t Free-Threading.
 #[pyclass(frozen)]
 pub struct NativeConcurrentDict {
@@ -180,7 +191,7 @@ impl NativeConcurrentDict {
         let h = compute_py_hash(&key)?;
         let shard = &self.shards[hash_to_shard(h, self.shard_mask)];
 
-        loop {
+        for attempt in 0..DEFAULT_MAX_RETRIES {
             let (snap_ver, candidates) = {
                 let mut guard = shard.buckets.write();
                 match guard.get_mut(&h) {
@@ -245,7 +256,11 @@ impl NativeConcurrentDict {
             if committed {
                 return Ok(());
             }
+            backoff_spin(attempt);
         }
+        Err(PyRuntimeError::new_err(
+            "NativeConcurrentDict.set() exceeded max retries under extreme contention",
+        ))
     }
 
     /// Insert `(key, value)` only if `key` is absent. Returns `True` if inserted, `False` otherwise.
@@ -258,7 +273,7 @@ impl NativeConcurrentDict {
         let h = compute_py_hash(&key)?;
         let shard = &self.shards[hash_to_shard(h, self.shard_mask)];
 
-        loop {
+        for attempt in 0..DEFAULT_MAX_RETRIES {
             let (snap_ver, candidates) = {
                 let mut guard = shard.buckets.write();
                 match guard.get(&h) {
@@ -304,7 +319,11 @@ impl NativeConcurrentDict {
             if committed {
                 return Ok(true);
             }
+            backoff_spin(attempt);
         }
+        Err(PyRuntimeError::new_err(
+            "NativeConcurrentDict.put_if_absent() exceeded max retries under extreme contention",
+        ))
     }
 
     /// Atomically replace value for `key` if current value equals `expected`.
@@ -318,7 +337,7 @@ impl NativeConcurrentDict {
         let h = compute_py_hash(&key)?;
         let shard = &self.shards[hash_to_shard(h, self.shard_mask)];
 
-        loop {
+        for attempt in 0..DEFAULT_MAX_RETRIES {
             let (snap_ver, candidates) = Self::snapshot_bucket(py, shard, h);
             let Some(idx) = Self::find_matching_key_ptr(py, &key, &candidates)? else {
                 return Ok(false);
@@ -357,12 +376,20 @@ impl NativeConcurrentDict {
             if let Some(res) = outcome {
                 return Ok(res);
             }
+            backoff_spin(attempt);
         }
+        Err(PyRuntimeError::new_err(
+            "NativeConcurrentDict.compare_and_swap() exceeded max retries under extreme contention",
+        ))
     }
 
-    /// Atomically compute a new value for `key` via `fn(current_or_none)` using
+    /// Atomically compute a new value for `key` via `fn(current_or_missing)` using
     /// optimistic shard-version validation (user `fn` runs outside all Rust locks).
-    #[pyo3(signature = (key, func, remove_sentinel = None, max_retries = 10000))]
+    ///
+    /// When `missing_sentinel` is provided, absent keys pass `missing_sentinel` to
+    /// `func` instead of `None`, allowing callers to distinguish absent keys from
+    /// keys legitimately mapped to `None` without TOCTOU races.
+    #[pyo3(signature = (key, func, remove_sentinel = None, max_retries = 10000, missing_sentinel = None))]
     pub fn compute(
         &self,
         py: Python<'_>,
@@ -370,17 +397,21 @@ impl NativeConcurrentDict {
         func: Bound<'_, PyAny>,
         remove_sentinel: Option<Bound<'_, PyAny>>,
         max_retries: usize,
+        missing_sentinel: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let h = compute_py_hash(&key)?;
         let shard = &self.shards[hash_to_shard(h, self.shard_mask)];
         let sentinel_ptr = remove_sentinel.as_ref().map(|s| s.as_ptr());
 
-        for _ in 0..max_retries {
+        for attempt in 0..max_retries {
             let (snap_ver, candidates) = Self::snapshot_bucket(py, shard, h);
             let matched = Self::find_matching_key_ptr(py, &key, &candidates)?;
             let current_arg = match matched {
                 Some(idx) => candidates[idx].1.clone_ref(py),
-                None => py.None(),
+                None => missing_sentinel
+                    .as_ref()
+                    .map(|m| m.clone().unbind())
+                    .unwrap_or_else(|| py.None()),
             };
             let matched_k_ptr = matched.map(|idx| candidates[idx].0.as_ptr());
 
@@ -437,6 +468,7 @@ impl NativeConcurrentDict {
             if committed {
                 return Ok(if is_remove { py.None() } else { computed.unbind() });
             }
+            backoff_spin(attempt);
         }
 
         Err(PyRuntimeError::new_err(
@@ -456,7 +488,7 @@ impl NativeConcurrentDict {
         let h = compute_py_hash(&key)?;
         let shard = &self.shards[hash_to_shard(h, self.shard_mask)];
 
-        loop {
+        for attempt in 0..DEFAULT_MAX_RETRIES {
             let (snap_ver, candidates) = Self::snapshot_bucket(py, shard, h);
             let Some(idx) = Self::find_matching_key_ptr(py, &key, &candidates)? else {
                 if has_default {
@@ -493,7 +525,11 @@ impl NativeConcurrentDict {
             if let Some(val) = removed_val {
                 return Ok(val);
             }
+            backoff_spin(attempt);
         }
+        Err(PyRuntimeError::new_err(
+            "NativeConcurrentDict.pop() exceeded max retries under extreme contention",
+        ))
     }
 
     pub fn clear(&self) {

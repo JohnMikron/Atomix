@@ -53,9 +53,15 @@ _CH_CLOSED = object()
 _CH_WAIT = object()
 
 
-def _resolve_future_safe(fut: asyncio.Future[Any], value: Any) -> None:
+def _resolve_future_safe(
+    fut: asyncio.Future[Any],
+    value: Any,
+    on_already_done: Optional[Callable[[], None]] = None,
+) -> None:
     if not fut.done():
         fut.set_result(value)
+    elif on_already_done is not None:
+        on_already_done()
 
 
 def _fail_future_safe(fut: asyncio.Future[Any], exc: BaseException) -> None:
@@ -99,6 +105,7 @@ async def async_dosync(
 
     retry_count = 0
     tx = Transaction(coordinator, timeout=timeout, max_retries=max_retries)
+    tx._bind_async_task(asyncio.current_task())
     coordinator.register_transaction(tx)
     _set_current_transaction(tx)
     try:
@@ -387,44 +394,64 @@ class AsyncSTMChannel(Generic[T]):
         self._name = name
 
     def _wake_getters(self, wake_all: bool = False) -> None:
-        to_wake: List[Tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
-        with self._cond:
-            self._cond.notify_all()
-            if wake_all:
-                to_wake.extend(self._get_waiters)
-                self._get_waiters.clear()
-            else:
-                while self._get_waiters:
-                    entry = self._get_waiters.popleft()
-                    if not entry[1].done():
-                        to_wake.append(entry)
-                        break
-        for loop, fut in to_wake:
-            if not fut.done() and not loop.is_closed():
-                try:
-                    loop.call_soon_threadsafe(_resolve_future_safe, fut, None)
-                except RuntimeError:
-                    pass
+        while True:
+            to_wake: List[Tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+            with self._cond:
+                self._cond.notify_all()
+                if wake_all:
+                    to_wake.extend(self._get_waiters)
+                    self._get_waiters.clear()
+                else:
+                    while self._get_waiters:
+                        entry = self._get_waiters.popleft()
+                        if not entry[1].done():
+                            to_wake.append(entry)
+                            break
+            if not to_wake:
+                return
+            delivered = False
+            cascade = (lambda: self._wake_getters(False)) if not wake_all else None
+            for loop, fut in to_wake:
+                if not fut.done() and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(
+                            _resolve_future_safe, fut, None, cascade
+                        )
+                        delivered = True
+                    except RuntimeError:
+                        pass
+            if wake_all or delivered:
+                return
 
     def _wake_putters(self, wake_all: bool = False) -> None:
-        to_wake: List[Tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
-        with self._cond:
-            self._cond.notify_all()
-            if wake_all:
-                to_wake.extend(self._put_waiters)
-                self._put_waiters.clear()
-            else:
-                while self._put_waiters:
-                    entry = self._put_waiters.popleft()
-                    if not entry[1].done():
-                        to_wake.append(entry)
-                        break
-        for loop, fut in to_wake:
-            if not fut.done() and not loop.is_closed():
-                try:
-                    loop.call_soon_threadsafe(_resolve_future_safe, fut, None)
-                except RuntimeError:
-                    pass
+        while True:
+            to_wake: List[Tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+            with self._cond:
+                self._cond.notify_all()
+                if wake_all:
+                    to_wake.extend(self._put_waiters)
+                    self._put_waiters.clear()
+                else:
+                    while self._put_waiters:
+                        entry = self._put_waiters.popleft()
+                        if not entry[1].done():
+                            to_wake.append(entry)
+                            break
+            if not to_wake:
+                return
+            delivered = False
+            cascade = (lambda: self._wake_putters(False)) if not wake_all else None
+            for loop, fut in to_wake:
+                if not fut.done() and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(
+                            _resolve_future_safe, fut, None, cascade
+                        )
+                        delivered = True
+                    except RuntimeError:
+                        pass
+            if wake_all or delivered:
+                return
 
     async def send(self, item: T, timeout: Optional[float] = None) -> bool:
         """Send `item` asynchronously with backpressure. Returns False if closed or timed out."""
@@ -458,6 +485,7 @@ class AsyncSTMChannel(Generic[T]):
                     continue
                 self._put_waiters.append((loop, fut))
 
+            woke_normally = False
             try:
                 if deadline is not None:
                     rem = deadline - time.monotonic()
@@ -466,15 +494,24 @@ class AsyncSTMChannel(Generic[T]):
                     await asyncio.wait_for(fut, timeout=rem)
                 else:
                     await fut
+                woke_normally = True
             except asyncio.TimeoutError:
                 return False
             finally:
-                if not fut.done():
+                if not woke_normally:
+                    removed = False
                     with self._lock:
                         try:
                             self._put_waiters.remove((loop, fut))
+                            removed = True
                         except ValueError:
                             pass
+                    # If our waiter was already popped/notified before cancel/timeout,
+                    # cascade the wakeup to the next waiting producer if space remains.
+                    if not removed and (
+                        self._closed.deref() or len(self._items.deref()) < self._maxsize
+                    ):
+                        self._wake_putters(False)
 
     async def receive(self, timeout: Optional[float] = None) -> T:
         """Receive next item asynchronously. Raises QueueClosedException if closed & empty."""
@@ -508,6 +545,7 @@ class AsyncSTMChannel(Generic[T]):
                     continue
                 self._get_waiters.append((loop, fut))
 
+            woke_normally = False
             try:
                 if deadline is not None:
                     rem = deadline - time.monotonic()
@@ -518,17 +556,26 @@ class AsyncSTMChannel(Generic[T]):
                     await asyncio.wait_for(fut, timeout=rem)
                 else:
                     await fut
+                woke_normally = True
             except asyncio.TimeoutError as exc:
                 raise TimeoutException(
                     f"AsyncSTMChannel.receive() timed out after {timeout}s"
                 ) from exc
             finally:
-                if not fut.done():
+                if not woke_normally:
+                    removed = False
                     with self._lock:
                         try:
                             self._get_waiters.remove((loop, fut))
+                            removed = True
                         except ValueError:
                             pass
+                    # If our waiter was already popped/notified before cancel/timeout,
+                    # cascade the wakeup to the next waiting consumer if items remain.
+                    if not removed and (
+                        self._closed.deref() or len(self._items.deref()) > 0
+                    ):
+                        self._wake_getters(False)
 
     def send_sync(self, item: T, timeout: Optional[float] = None) -> bool:
         """Synchronous / transactional send safe for worker threads & enclosing STM transactions."""

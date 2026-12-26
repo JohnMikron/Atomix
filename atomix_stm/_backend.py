@@ -7,6 +7,7 @@ disabled via `ATOMIX_DISABLE_NATIVE=1`, seamlessly falls back to pure Python.
 """
 
 import os
+import sys
 from typing import Any, Dict, Optional
 
 _DISABLE_NATIVE = os.getenv("ATOMIX_DISABLE_NATIVE", "").strip().lower() in (
@@ -50,12 +51,18 @@ if not _DISABLE_NATIVE:
 
 def get_backend_info() -> Dict[str, Any]:
     """Return runtime metadata describing the active Atomix acceleration backend."""
+    runtime_gil_enabled = bool(getattr(sys, "_is_gil_enabled", lambda: True)())
     if HAS_NATIVE and _native_backend_info is not None:
-        return dict(_native_backend_info())
+        info = dict(_native_backend_info())
+        info.setdefault("extension_gil_used", False)
+        info["runtime_gil_enabled"] = runtime_gil_enabled
+        return info
     return {
         "backend": "python",
         "crate_version": None,
         "gil_used": False,
+        "extension_gil_used": False,
+        "runtime_gil_enabled": runtime_gil_enabled,
         "free_threading_safe": True,
         "hardware_atomics": False,
         "native_disabled_by_env": _DISABLE_NATIVE,

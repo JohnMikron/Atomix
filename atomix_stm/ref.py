@@ -115,6 +115,36 @@ class Ref(Generic[T]):
             return False
         return True
 
+    def _validate_snapshot_read(
+        self,
+        read_version: VersionStamp,
+        snapshot_version: VersionStamp,
+        tx_id: int,
+    ) -> bool:
+        """
+        Validate a read-only transaction's MVCC snapshot read against concurrent writers.
+
+        Returns False if another writer currently holds the commit lock on this Ref OR
+        if a commit with `logical_time <= snapshot_version.logical_time` became visible
+        after `read_version` was read (preventing cross-Ref torn reads). Future writes
+        with `logical_time > snapshot_version.logical_time` do NOT cause false aborts.
+        """
+        owner1 = self._commit_lock_owner
+        if owner1 != 0 and owner1 != tx_id:
+            return False
+        if self._version == read_version:
+            owner2 = self._commit_lock_owner
+            return owner2 == 0 or owner2 == tx_id
+        # A newer version was committed; verify whether it is strictly > snapshot_version.
+        try:
+            _, current_snap_ver = self._read_at_version(snapshot_version)
+        except HistoryExpiredException:
+            return False
+        if current_snap_ver != read_version:
+            return False
+        owner2 = self._commit_lock_owner
+        return owner2 == 0 or owner2 == tx_id
+
     def _read_raw(self) -> T:
         with self._lock:
             return self._value

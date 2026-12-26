@@ -1,3 +1,5 @@
+from collections import deque
+import contextvars
 import logging
 import threading
 import time
@@ -5,6 +7,7 @@ from typing import (
     Any,
     Callable,
     ClassVar,
+    Deque,
     Generic,
     Iterator,
     List,
@@ -290,7 +293,7 @@ class STMQueue(Generic[T]):
 
 
 class STMAgent(Generic[T]):
-    """Asynchronous agent for managing shared state via thread pool."""
+    """Asynchronous agent for managing shared state with strict per-agent FIFO execution."""
 
     __slots__ = (
         "_ref",
@@ -299,6 +302,8 @@ class STMAgent(Generic[T]):
         "_pending_count_lock",
         "_pending",
         "_pending_count",
+        "_queue",
+        "_draining",
     )
     _agent_pool: ClassVar[Optional[Any]] = None
     _agent_pool_lock = threading.Lock()
@@ -310,12 +315,19 @@ class STMAgent(Generic[T]):
         self._pending_count_lock = threading.Lock()
         self._pending = threading.Condition(self._pending_count_lock)
         self._pending_count = 0
+        self._queue: Deque[Tuple[Callable[..., T], Tuple[Any, ...], Any]] = deque()
+        self._draining = False
 
-    def send(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> None:
-        with self._pending_count_lock:
-            self._pending_count += 1
+    def _drain(self) -> None:
+        while True:
+            with self._pending_count_lock:
+                if not self._queue:
+                    self._draining = False
+                    if self._pending_count == 0:
+                        self._pending.notify_all()
+                    return
+                fn, args, kwargs = self._queue.popleft()
 
-        def task() -> None:
             @atomically
             def do_update() -> None:
                 self._ref.alter(fn, *args, **kwargs)
@@ -332,16 +344,31 @@ class STMAgent(Generic[T]):
                     if self._pending_count == 0:
                         self._pending.notify_all()
 
-        if STMAgent._agent_pool is None:
-            with STMAgent._agent_pool_lock:
-                if STMAgent._agent_pool is None:
-                    import concurrent.futures
-                    import os
+    def send(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> None:
+        should_schedule = False
+        with self._pending_count_lock:
+            self._queue.append((fn, args, kwargs))
+            self._pending_count += 1
+            if not self._draining:
+                self._draining = True
+                should_schedule = True
 
-                    STMAgent._agent_pool = concurrent.futures.ThreadPoolExecutor(
-                        max_workers=os.cpu_count() or 4, thread_name_prefix="STMAgent"
-                    )
-        cast(Any, STMAgent._agent_pool).submit(task)
+        if should_schedule:
+            if STMAgent._agent_pool is None or getattr(
+                STMAgent._agent_pool, "_shutdown", False
+            ):
+                with STMAgent._agent_pool_lock:
+                    if STMAgent._agent_pool is None or getattr(
+                        STMAgent._agent_pool, "_shutdown", False
+                    ):
+                        import concurrent.futures
+                        import os
+
+                        STMAgent._agent_pool = concurrent.futures.ThreadPoolExecutor(
+                            max_workers=os.cpu_count() or 4,
+                            thread_name_prefix="STMAgent",
+                        )
+            cast(Any, STMAgent._agent_pool).submit(self._drain)
 
     def deref(self) -> T:
         return self._ref.deref()
@@ -367,45 +394,53 @@ class STMAgent(Generic[T]):
             while self._pending_count > 0:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    break
+                    raise TimeoutException(
+                        f"STMAgent {self._ref.name or ''} await_value timed out after {timeout}s "
+                        f"with {self._pending_count} pending action(s)"
+                    )
                 self._pending.wait(timeout=remaining)
         return self.deref()
 
 
 class STMVar(Generic[T]):
-    """Dynamic variable with thread-local bindings."""
+    """Dynamic variable with ContextVar-backed thread & asyncio.Task-isolated bindings."""
+
+    _unset: ClassVar[Any] = object()
 
     def __init__(self, initial_value: T, name: Optional[str] = None) -> None:
         self._root_value = initial_value
-        self._local = threading.local()
+        self._cvar: contextvars.ContextVar[Any] = contextvars.ContextVar(
+            f"stm_var_{name or id(self)}", default=self._unset
+        )
         self.name = name
 
     def deref(self) -> T:
-        return getattr(self._local, "value", self._root_value)
+        val = self._cvar.get()
+        if val is self._unset:
+            return self._root_value
+        return cast(T, val)
 
     @property
     def value(self) -> T:
         return self.deref()
 
     def binding(self, value: T) -> Any:
+        cvar = self._cvar
+
         class BindingContext:
-            def __init__(self, local: Any, val: Any, root: Any) -> None:
-                self.local = local
+            def __init__(self, val: T) -> None:
                 self.val = val
-                self.root = root
-                self.has_old = hasattr(local, "value")
-                self.old = getattr(local, "value", None)
+                self._token: Optional[contextvars.Token[Any]] = None
 
             def __enter__(self) -> None:
-                self.local.value = self.val
+                self._token = cvar.set(self.val)
 
             def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-                if self.has_old:
-                    self.local.value = self.old
-                else:
-                    delattr(self.local, "value")
+                if self._token is not None:
+                    cvar.reset(self._token)
+                    self._token = None
 
-        return BindingContext(self._local, value, self._root_value)
+        return BindingContext(value)
 
 
 class STMPromise(Generic[T]):

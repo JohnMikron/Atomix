@@ -15,10 +15,18 @@ use seqlock::NativeSeqLock;
 /// Return diagnostic metadata about the compiled Rust native backend.
 #[pyfunction]
 fn backend_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
+    let runtime_gil_enabled = py
+        .import("sys")
+        .and_then(|sys_mod| sys_mod.getattr("_is_gil_enabled"))
+        .and_then(|fn_obj| fn_obj.call0())
+        .and_then(|val| val.extract::<bool>())
+        .unwrap_or(true);
     let info = PyDict::new(py);
     info.set_item("backend", "rust")?;
     info.set_item("crate_version", env!("CARGO_PKG_VERSION"))?;
     info.set_item("gil_used", false)?;
+    info.set_item("extension_gil_used", false)?;
+    info.set_item("runtime_gil_enabled", runtime_gil_enabled)?;
     info.set_item("free_threading_safe", true)?;
     info.set_item("hardware_atomics", true)?;
     Ok(info.unbind())

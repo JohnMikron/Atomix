@@ -65,10 +65,15 @@ class RWLock:
         self._write_ready = threading.Condition(self._lock)
 
     def acquire_read(self, timeout: Optional[float] = None) -> bool:
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
         with self._read_ready:
             while self._writers > 0 or self._pending_writers > 0:
-                if not self._read_ready.wait(timeout):
-                    return False
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not self._read_ready.wait(remaining):
+                        return False
+                else:
+                    self._read_ready.wait()
             self._readers += 1
             return True
 
@@ -79,12 +84,17 @@ class RWLock:
                 self._write_ready.notify_all()
 
     def acquire_write(self, timeout: Optional[float] = None) -> bool:
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
         with self._write_ready:
             self._pending_writers += 1
             try:
                 while self._writers > 0 or self._readers > 0:
-                    if not self._write_ready.wait(timeout):
-                        return False
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not self._write_ready.wait(remaining):
+                            return False
+                    else:
+                        self._write_ready.wait()
                 self._writers += 1
                 return True
             finally:
@@ -109,17 +119,25 @@ class SeqLock(Generic[T]):
     `threading.Lock` and readers perform optimistic double-checked sequence reads.
     """
 
-    __slots__ = ("_sequence", "_value", "_write_lock", "_native")
+    __slots__ = ("_sequence", "_value", "_write_lock_obj", "_native")
 
     def __init__(self, initial_value: T) -> None:
-        self._sequence = 0
-        self._value = initial_value
-        self._write_lock = threading.Lock()
         self._native: Any = (
             _NativeSeqLock(initial_value)
             if (HAS_NATIVE and _NativeSeqLock is not None)
             else None
         )
+        self._sequence = 0
+        self._value = initial_value
+        self._write_lock_obj: Optional[threading.Lock] = (
+            None if self._native is not None else threading.Lock()
+        )
+
+    @property
+    def _write_lock(self) -> threading.Lock:
+        if self._write_lock_obj is None:
+            self._write_lock_obj = threading.Lock()
+        return self._write_lock_obj
 
     def read(self) -> T:
         if self._native is not None:
@@ -203,10 +221,14 @@ class SeqLock(Generic[T]):
     def cas(self, expected_seq: int, expected_value: T, new_value: T) -> bool:
         if self._native is not None:
             return bool(self._native.cas(expected_seq, expected_value, new_value))
+        # Evaluate Python __eq__ strictly outside _write_lock to prevent re-entrant deadlocks.
+        cur_seq, cur_val = self.read_with_seq()
+        if cur_seq != expected_seq:
+            return False
+        if not (cur_val is expected_value or cur_val == expected_value):
+            return False
         with self._write_lock:
-            if self._sequence == expected_seq and (
-                self._value is expected_value or self._value == expected_value
-            ):
+            if self._sequence == expected_seq and self._value is cur_val:
                 self._sequence += 1
                 self._value = new_value
                 self._sequence += 1
@@ -216,10 +238,15 @@ class SeqLock(Generic[T]):
     def cas_value(self, expected_value: T, new_value: T) -> bool:
         if self._native is not None:
             return bool(self._native.cas_value(expected_value, new_value))
-        with self._write_lock:
-            if self._value is expected_value or self._value == expected_value:
-                self._sequence += 1
-                self._value = new_value
-                self._sequence += 1
-                return True
-            return False
+        # Evaluate Python __eq__ strictly outside _write_lock to prevent re-entrant deadlocks.
+        for _ in range(1000):
+            cur_seq, cur_val = self.read_with_seq()
+            if not (cur_val is expected_value or cur_val == expected_value):
+                return False
+            with self._write_lock:
+                if self._sequence == cur_seq and self._value is cur_val:
+                    self._sequence += 1
+                    self._value = new_value
+                    self._sequence += 1
+                    return True
+        return False

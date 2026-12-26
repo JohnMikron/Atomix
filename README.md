@@ -1,4 +1,4 @@
-# Atomix v5.0.0
+# Atomix v5.0.1
 
 **Free-Threading Concurrency Primitives (`ConcurrentDict`, `AtomicCounter`, Sharded LRU, `asyncio` Bridge) + Deadlock-Free TL2/MVCC Software Transactional Memory for Python 3.13+ / 3.14+ (No-GIL Ready)**
 

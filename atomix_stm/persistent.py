@@ -420,7 +420,10 @@ class PersistentVector(Generic[T]):
         if self._count == 0:
             raise IndexError("Cannot pop empty vector")
         if self._count == 1:
-            return PersistentVector.empty()
+            return PersistentVector(
+                _internal=(0, _VEC_BITS, [], []),
+                json_encoder=self._json_encoder,
+            )
         if len(self._tail) > 1:
             return PersistentVector(
                 _internal=(self._count - 1, self._shift, self._root, self._tail[:-1]),
@@ -779,7 +782,11 @@ class PersistentHashMap(Generic[K, V]):
     def assoc(self, key: K, value: V) -> "PersistentHashMap[K, V]":
         h = hash(key)
         new_root, added = self._assoc(self._root, h, key, value, 0)
-        return PersistentHashMap(new_root, self._size + (1 if added else 0))
+        return PersistentHashMap(
+            new_root,
+            self._size + (1 if added else 0),
+            json_encoder=self._json_encoder,
+        )
 
     def _assoc(
         self, node: Dict[int, Any], h: int, key: K, value: V, shift: int = 0
@@ -802,7 +809,8 @@ class PersistentHashMap(Generic[K, V]):
                 is_exact_hash = False
                 for k, v in entry:
                     if k == key:
-                        new_list.append([key, value])
+                        # Preserve original key object on equal-key update (Python dict semantics).
+                        new_list.append([k, value])
                         found = True
                     else:
                         new_list.append([k, v])
@@ -831,7 +839,11 @@ class PersistentHashMap(Generic[K, V]):
     def dissoc(self, key: K) -> "PersistentHashMap[K, V]":
         h = hash(key)
         new_root, removed = self._dissoc(self._root, h, key, 0)
-        return PersistentHashMap(new_root, self._size - (1 if removed else 0))
+        return PersistentHashMap(
+            new_root,
+            self._size - (1 if removed else 0),
+            json_encoder=self._json_encoder,
+        )
 
     def _dissoc(
         self, node: Dict[int, Any], h: int, key: K, shift: int = 0

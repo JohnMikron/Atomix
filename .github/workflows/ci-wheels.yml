@@ -39,6 +39,7 @@ jobs:
   build-and-test-rust-wheels:
     name: Native Rust Wheel (${{ matrix.os }} / py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -83,25 +84,24 @@ jobs:
         run: |
           python -m pip install --upgrade pip build setuptools wheel
           python - <<'EOF'
+          import re
+          import tomllib
           from pathlib import Path
-          pure = """[build-system]
-          requires = ["setuptools>=61.0", "wheel"]
-          build-backend = "setuptools.build_meta"
-
-          [project]
-          name = "atomix-stm"
-          version = "5.0.0"
-          description = "Atomix: Software Transactional Memory & Free-Threading Concurrency Primitives for Python 3.13+/3.14+"
-          readme = "README.md"
-          license = "MIT"
-          requires-python = ">=3.13"
-          dependencies = []
-
-          [tool.setuptools.packages.find]
-          where = ["."]
-          include = ["atomix_stm*"]
-          """
-          Path("pyproject.toml").write_text(pure, encoding="utf-8")
+          text = Path("pyproject.toml").read_text(encoding="utf-8")
+          text = re.sub(
+              r"\[build-system\].*?(?=\[project\])",
+              '[build-system]\nrequires = ["setuptools>=61.0", "wheel"]\nbuild-backend = "setuptools.build_meta"\n\n',
+              text,
+              count=1,
+              flags=re.S,
+          )
+          text = re.sub(r"\[tool\.maturin\].*?(?=\[tool\.|\Z)", "", text, flags=re.S)
+          text += '\n[tool.setuptools.packages.find]\nwhere = ["."]\ninclude = ["atomix_stm*"]\n'
+          parsed = tomllib.loads(text)
+          assert parsed["project"]["authors"], "Missing authors"
+          assert parsed["project"]["classifiers"], "Missing classifiers"
+          assert parsed["project"]["urls"], "Missing urls"
+          Path("pyproject.toml").write_text(text, encoding="utf-8")
           EOF
           python -m build --wheel --outdir dist-pure
       - uses: actions/upload-artifact@v4

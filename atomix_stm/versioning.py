@@ -53,13 +53,21 @@ class VersionStamp:
 _tx_var: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
     "atomix_current_tx", default=None
 )
-# Retained for backward compatibility with any caller inspecting module globals.
-_tx_context = threading.local()
 
 
 def _get_current_transaction() -> Optional[Any]:
-    """Get the current thread/task-active Transaction object."""
-    return _tx_var.get()
+    """
+    Get the current thread/task-active Transaction object.
+
+    Guards against Python 3.14t free-threaded `thread_inherit_context=1`, where
+    child OS threads inherit a copy of the parent's ContextVar state.
+    """
+    tx = _tx_var.get()
+    if tx is not None:
+        owner_tid = getattr(tx, "_owner_thread_id", None)
+        if owner_tid is not None and owner_tid != threading.get_ident():
+            return None
+    return tx
 
 
 def _set_current_transaction(tx: Optional[Any]) -> None:

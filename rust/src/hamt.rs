@@ -138,8 +138,12 @@ impl HamtNode {
                         {
                             let mut new_entries: Vec<Entry> =
                                 entries.iter().map(|e| e.clone_with_py(py)).collect();
-                            new_entries[idx] =
-                                Entry::Leaf(hash, key.clone().unbind(), value.clone_ref(py));
+                            // Preserve existing key object on equal-key update (Python dict semantics).
+                            new_entries[idx] = Entry::Leaf(
+                                *existing_hash,
+                                existing_key.clone_ref(py),
+                                value.clone_ref(py),
+                            );
                             return Ok((
                                 Arc::new(HamtNode::Bitmap {
                                     bitmap: *bitmap,
@@ -333,7 +337,22 @@ impl HamtNode {
                             Some(new_child) => {
                                 let mut new_entries: Vec<Entry> =
                                     entries.iter().map(|e| e.clone_with_py(py)).collect();
-                                new_entries[idx] = Entry::Branch(new_child);
+                                // Collapse single-leaf Branch back into a direct Leaf to keep trie compact.
+                                let collapsed = match new_child.as_ref() {
+                                    HamtNode::Bitmap {
+                                        entries: child_entries,
+                                        ..
+                                    } if child_entries.len() == 1 => match &child_entries[0] {
+                                        Entry::Leaf(lh, lk, lv) => Some(Entry::Leaf(
+                                            *lh,
+                                            lk.clone_ref(py),
+                                            lv.clone_ref(py),
+                                        )),
+                                        Entry::Branch(_) => None,
+                                    },
+                                    _ => None,
+                                };
+                                new_entries[idx] = collapsed.unwrap_or(Entry::Branch(new_child));
                                 Ok((
                                     Some(Arc::new(HamtNode::Bitmap {
                                         bitmap: *bitmap,
@@ -568,29 +587,45 @@ impl NativeTransientHashMap {
         value: Py<PyAny>,
     ) -> PyResult<Bound<'py, Self>> {
         let h = key.hash()? as u64;
-        let (root, size) = {
-            let guard = slf.get().state.lock();
-            match guard.as_ref() {
-                Some((r, sz)) => (Arc::clone(r), *sz),
-                None => {
-                    return Err(PyRuntimeError::new_err(
-                        "Transient hash map cannot be modified after persistent() call",
-                    ))
+        for attempt in 0..10_000usize {
+            let (root, size) = {
+                let guard = slf.get().state.lock();
+                match guard.as_ref() {
+                    Some((r, sz)) => (Arc::clone(r), *sz),
+                    None => {
+                        return Err(PyRuntimeError::new_err(
+                            "Transient hash map cannot be modified after persistent() call",
+                        ))
+                    }
                 }
+            };
+            // Compute updated tree outside the mutex so Python `__eq__` never runs under lock.
+            let (next_root, added) = HamtNode::assoc(&root, py, h, &key, &value, 0)?;
+            let committed = {
+                let mut guard = slf.get().state.lock();
+                match guard.as_ref() {
+                    None => {
+                        return Err(PyRuntimeError::new_err(
+                            "Transient hash map cannot be modified after persistent() call",
+                        ))
+                    }
+                    Some((cur_root, _)) if Arc::ptr_eq(cur_root, &root) => {
+                        *guard = Some((next_root, size + usize::from(added)));
+                        true
+                    }
+                    Some(_) => false,
+                }
+            };
+            if committed {
+                return Ok(slf);
             }
-        };
-        // Compute updated tree outside the mutex so Python `__eq__` never runs under lock.
-        let (next_root, added) = HamtNode::assoc(&root, py, h, &key, &value, 0)?;
-        {
-            let mut guard = slf.get().state.lock();
-            if guard.is_none() {
-                return Err(PyRuntimeError::new_err(
-                    "Transient hash map cannot be modified after persistent() call",
-                ));
+            if attempt >= 8 {
+                std::thread::yield_now();
             }
-            *guard = Some((next_root, size + usize::from(added)));
         }
-        Ok(slf)
+        Err(PyRuntimeError::new_err(
+            "NativeTransientHashMap.assoc() exceeded max retries under concurrent modification",
+        ))
     }
 
     pub fn dissoc<'py>(
@@ -599,31 +634,47 @@ impl NativeTransientHashMap {
         key: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, Self>> {
         let h = key.hash()? as u64;
-        let (root, size) = {
-            let guard = slf.get().state.lock();
-            match guard.as_ref() {
-                Some((r, sz)) => (Arc::clone(r), *sz),
-                None => {
-                    return Err(PyRuntimeError::new_err(
-                        "Transient hash map cannot be modified after persistent() call",
-                    ))
+        for attempt in 0..10_000usize {
+            let (root, size) = {
+                let guard = slf.get().state.lock();
+                match guard.as_ref() {
+                    Some((r, sz)) => (Arc::clone(r), *sz),
+                    None => {
+                        return Err(PyRuntimeError::new_err(
+                            "Transient hash map cannot be modified after persistent() call",
+                        ))
+                    }
                 }
+            };
+            let (next_root_opt, removed) = HamtNode::dissoc(&root, py, h, &key, 0)?;
+            let committed = {
+                let mut guard = slf.get().state.lock();
+                match guard.as_ref() {
+                    None => {
+                        return Err(PyRuntimeError::new_err(
+                            "Transient hash map cannot be modified after persistent() call",
+                        ))
+                    }
+                    Some((cur_root, _)) if Arc::ptr_eq(cur_root, &root) => {
+                        *guard = Some((
+                            next_root_opt.unwrap_or_else(HamtNode::empty),
+                            size - usize::from(removed),
+                        ));
+                        true
+                    }
+                    Some(_) => false,
+                }
+            };
+            if committed {
+                return Ok(slf);
             }
-        };
-        let (next_root_opt, removed) = HamtNode::dissoc(&root, py, h, &key, 0)?;
-        {
-            let mut guard = slf.get().state.lock();
-            if guard.is_none() {
-                return Err(PyRuntimeError::new_err(
-                    "Transient hash map cannot be modified after persistent() call",
-                ));
+            if attempt >= 8 {
+                std::thread::yield_now();
             }
-            *guard = Some((
-                next_root_opt.unwrap_or_else(HamtNode::empty),
-                size - usize::from(removed),
-            ));
         }
-        Ok(slf)
+        Err(PyRuntimeError::new_err(
+            "NativeTransientHashMap.dissoc() exceeded max retries under concurrent modification",
+        ))
     }
 
     pub fn persistent(&self) -> PyResult<NativePersistentHashMap> {

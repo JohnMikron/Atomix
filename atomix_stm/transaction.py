@@ -32,6 +32,7 @@ class ReadLogEntry:
     ref_id: int
     version_read: VersionStamp
     value_hash: int
+    value: Any = None
 
 
 @dataclass(slots=True)
@@ -120,6 +121,11 @@ class Transaction:
         self._lock = threading.RLock()
         self._depth = 0
         self._savepoint_counter = 0
+        self._owner_thread_id: int = threading.get_ident()
+        self._owner_task: Optional[Any] = None
+
+    def _bind_async_task(self, task: Optional[Any]) -> None:
+        self._owner_task = task
 
     def add_post_commit_hook(self, fn: Callable[[], Any]) -> None:
         """Register a side-effect callback to run once AFTER the transaction commits."""
@@ -140,6 +146,18 @@ class Transaction:
         return time.time() - self._start_time
 
     def _check_active(self) -> None:
+        if self._owner_task is not None:
+            import asyncio
+
+            try:
+                cur_task = asyncio.current_task()
+            except RuntimeError:
+                cur_task = None
+            if cur_task is not None and cur_task is not self._owner_task:
+                raise STMException(
+                    "Cannot share an active async STM transaction across spawned "
+                    "child asyncio.Tasks; start a separate async_dosync() inside the child task"
+                )
         if self._state != TransactionState.ACTIVE:
             if self._state == TransactionState.ABORTED:
                 raise TransactionAbortedException(
@@ -200,13 +218,25 @@ class Transaction:
                     value = commute.function(value, *commute.args, **commute.kwargs)
                 return value
 
+            if ref_id in self._read_log:
+                return self._read_log[ref_id].value
+
+            # If another writer currently holds the commit lock on this Ref,
+            # abort/retry immediately to prevent observing an in-progress commit
+            # at or below self.snapshot_version.
+            if ref._commit_lock_owner != 0 and ref._commit_lock_owner != self.id:
+                raise ConflictException(
+                    f"Ref {ref_id} is currently being committed by another transaction",
+                    conflicting_refs=frozenset((ref_id,)),
+                )
+
             value, version = ref._read_at_version(self.snapshot_version)
             try:
                 val_hash = hash(value)
             except TypeError:
                 val_hash = id(value)
             self._read_log[ref_id] = ReadLogEntry(
-                ref_id=ref_id, version_read=version, value_hash=val_hash
+                ref_id=ref_id, version_read=version, value_hash=val_hash, value=value
             )
             self._coordinator.history.record_access(ref_id)
             return value
@@ -216,16 +246,12 @@ class Transaction:
             self._check_active()
             ref_id = ref.id
             self._touched_refs[ref_id] = ref
-            old_entry = self._write_log.get(ref_id)
-            old_value = old_entry.old_value if old_entry else ref._read_raw()
             ref._validate(value)
             self._write_log[ref_id] = WriteLogEntry(
                 ref_id=ref_id,
-                old_value=old_value
-                if ref_id not in self._write_log
-                else (old_entry.old_value if old_entry else None),
+                old_value=None,
                 new_value=value,
-                old_version=ref._get_version(),
+                old_version=None,
             )
 
     def _commute_ref(
@@ -297,14 +323,35 @@ class Transaction:
         try:
             write_set = set(self._write_log.keys()) | set(self._commutes.keys())
 
-            # Fast path for read-only transactions: MVCC snapshot isolation already
-            # guaranteed consistent reads at self.snapshot_version, so no write locks
-            # or global clock advance are required.
+            # Fast path for read-only transactions: no write locks and no global
+            # clock advance. When multiple Refs were read, validate that no writer
+            # committed a version <= self.snapshot_version after our read (preventing
+            # cross-Ref torn reads under concurrent TL2 commits).
             if not write_set:
+                if len(self._read_log) > 1:
+                    ro_conflicts: set[int] = set()
+                    for ref_id, ro_entry in self._read_log.items():
+                        ref_obj = self._resolve_ref(ref_id)
+                        if ref_obj is not None and not ref_obj._validate_snapshot_read(
+                            ro_entry.version_read, self.snapshot_version, self.id
+                        ):
+                            ro_conflicts.add(ref_id)
+                    if ro_conflicts:
+                        frozen_ro = frozenset(ro_conflicts)
+                        self._coordinator.record_conflict(frozen_ro)
+                        self._coordinator.contention.record_conflict(
+                            set(frozen_ro), self._retry_count
+                        )
+                        raise ConflictException(
+                            f"Read-only snapshot conflict on refs {frozen_ro}",
+                            conflicting_refs=frozen_ro,
+                        )
                 self._state = TransactionState.COMMITTED
+                ro_refs = set(self._read_log.keys())
                 hooks = list(self._post_commit_hooks)
                 self._post_commit_hooks.clear()
                 self._touched_refs.clear()
+                self._coordinator.contention.record_success(ro_refs)
                 self._coordinator.record_commit()
                 if hasattr(self._coordinator, "record_latency"):
                     self._coordinator.record_latency(time.time() - commit_start_time)
