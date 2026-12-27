@@ -12,7 +12,7 @@ Atomix eliminates single-lock bottlenecks in free-threaded Python (`3.13t` / `3.
 
 ## Benchmarks vs. Python Standard Library (8 Threads, `PYTHON_GIL=0`)
 
-Measured on **Python 3.14.5t (`GIL enabled: False`)**, 8 threads (full methodology & Pure-Python vs. Rust breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+Measured on **Python 3.14.5t (`GIL enabled: False`)**, 8 threads (full methodology & Pure-Python vs. Rust breakdown in [docs/BENCHMARKS.md](https://github.com/JohnMikron/Atomix/blob/main/docs/BENCHMARKS.md)):
 
 | Workload (8 threads, `PYTHON_GIL=0`) | Python stdlib | Atomix v5.0.1 | Speedup |
 |---|---:|---:|---:|
@@ -110,12 +110,12 @@ transfer(200)  # 800, 700
 
 ## Documentation
 
-- **Deep Internals & Concurrency Guarantees:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **Full Benchmarks & Reproduction:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
-- **Tutorial & API Walkthrough:** [docs/TUTORIAL.md](docs/TUTORIAL.md)
-- **Design Comparison:** [docs/COMPARISON.md](docs/COMPARISON.md)
-- **Release History:** [CHANGELOG.md](CHANGELOG.md)
+- **Deep Internals & Concurrency Guarantees:** [docs/ARCHITECTURE.md](https://github.com/JohnMikron/Atomix/blob/main/docs/ARCHITECTURE.md)
+- **Full Benchmarks & Reproduction:** [docs/BENCHMARKS.md](https://github.com/JohnMikron/Atomix/blob/main/docs/BENCHMARKS.md)
+- **Tutorial & API Walkthrough:** [docs/TUTORIAL.md](https://github.com/JohnMikron/Atomix/blob/main/docs/TUTORIAL.md)
+- **Design Comparison:** [docs/COMPARISON.md](https://github.com/JohnMikron/Atomix/blob/main/docs/COMPARISON.md)
+- **Release History:** [CHANGELOG.md](https://github.com/JohnMikron/Atomix/blob/main/CHANGELOG.md)
 
 ## License
 
-MIT License — see [LICENSE](LICENSE). © 2026 John Mikron.
+MIT License — see [LICENSE](https://github.com/JohnMikron/Atomix/blob/main/LICENSE). © 2026 John Mikron.
