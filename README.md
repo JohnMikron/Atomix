@@ -19,18 +19,41 @@ Atomix gives Python 3.13t/3.14t developers two layers of concurrency tools in on
 pip install atomix-stm
 ```
 
-- Prebuilt native Rust wheels (`atomix_stm._native`, declared `#[pymodule(gil_used = false)]`) are built for `cp313`, `cp313t`, `cp314`, and `cp314t` on Linux, macOS, and Windows.
-- On any other platform or Python build, installation falls back automatically to the universal pure-Python wheel (`py3-none-any`) with zero required dependencies.
-- Check the active backend at runtime:
+### Prebuilt Native Wheels (18 Release Files on PyPI)
+
+Every release ships **16 prebuilt Rust/PyO3 native wheels** (`#[pymodule(gil_used = false)]` — never re-enabling the GIL on free-threaded Python), plus a universal pure-Python fallback wheel (`py3-none-any`) and source distribution (`sdist`):
+
+| Platform | Architecture | Python Builds Covered | Wheel Tag |
+|---|---|---|---|
+| **Linux** (`manylinux_2_28`) | `x86_64` | `3.13`, `3.13t`, `3.14`, `3.14t` | `manylinux_2_28_x86_64` |
+| **Linux** (`manylinux_2_28`) | `aarch64` (AWS Graviton / Mac Docker) | `3.13`, `3.13t`, `3.14`, `3.14t` | `manylinux_2_28_aarch64` |
+| **macOS** (Apple Silicon) | `arm64` | `3.13`, `3.13t`, `3.14`, `3.14t` | `macosx_11_0_arm64` |
+| **Windows** | `amd64` | `3.13`, `3.13t`, `3.14`, `3.14t` | `win_amd64` |
+| **Universal Fallback** | Any | `>=3.13` (0 dependencies) | `py3-none-any` + `.tar.gz` |
+
+Check the active backend and runtime GIL state:
 
 ```python
 from atomix_stm import get_backend_info
 
 print(get_backend_info())
-# {'backend': 'rust' | 'python', 'gil_used': False, 'free_threading_safe': True, ...}
+# {'backend': 'rust', 'crate_version': '5.0.1', 'gil_used': False,
+#  'extension_gil_used': False, 'runtime_gil_enabled': False,
+#  'free_threading_safe': True, 'hardware_atomics': True}
 ```
 
 Set `ATOMIX_DISABLE_NATIVE=1` to force the pure-Python backend for debugging or A/B benchmarking.
+
+### What Runs in Rust vs. Pure Python (Backend Matrix)
+
+| Primitive / Subsystem | Rust `_native` Backend | Pure-Python Fallback |
+|---|---|---|
+| `AtomicInt`, `AtomicCounter`, `AtomicBool` | Hardware `AtomicI64` / `AtomicBool` (`AcqRel`/`SeqCst`) | Per-instance `threading.Lock` |
+| `ConcurrentDict` | 64-way cache-line padded Rust shards (`parking_lot::RwLock`, out-of-lock `__eq__`/callbacks) | 64-way sharded `threading.Lock` + `dict` |
+| `SeqLock`, STM Logical Clock & Tx IDs | `NativeSeqLock` + cache-line padded `AtomicU64` | `threading.Lock` + sequence counter |
+| `FastPersistentHashMap` / `FastTransientHashMap` | Rust 32-way bitmap HAMT (`Arc` structural sharing + `Arc::ptr_eq` CAS) | Pure-Python HAMT (`PersistentHashMap`) |
+| `ThreadSafeLRUCache` | Pure Python (16-way sharded `OrderedDict` + per-key singleflight + TTL) | Same (uses Rust `AtomicCounter` for telemetry) |
+| STM Core (`Ref`, `dosync`, `savepoint`), `asyncio` Bridge, `PersistentVector` | Pure Python (accelerated by Rust clock/SeqLock) | Same |
 
 ---
 
@@ -177,7 +200,22 @@ print(f"Native Backend: {stats['native_backend']}")
 
 ## Honest Benchmarks & Reproduction
 
-Run the included benchmark suite on your machine (ideally on free-threaded `python3.13t` / `python3.14t` with `PYTHON_GIL=0` and the Rust backend built via `maturin develop --release`):
+### 1. Atomix v5.0.1 vs. Python Standard Library (8 Threads, `PYTHON_GIL=0`)
+
+Measured on **Windows 11 (12-core CPU), Python 3.14.5 free-threading (`GIL enabled: False`)** at **8 threads** comparing standard single-lock Python baselines against Atomix v5.0.1 (`rust` backend):
+
+| Workload (8 threads, `PYTHON_GIL=0`) | Python stdlib Baseline | Atomix v5.0.1 | Speedup |
+|---|---:|---:|---:|
+| **Shared Counter** (`threading.Lock` + `int` vs `AtomicCounter`) | 167,573 ops/s | **2,295,397 ops/s** | **13.70x** |
+| **Shared Map 80R/20W** (`threading.Lock` + `dict` vs `ConcurrentDict`) | 137,210 ops/s | **2,111,558 ops/s** | **15.39x** |
+| **Shared Map 50R/50W** (`threading.Lock` + `dict` vs `ConcurrentDict`) | 139,593 ops/s | **2,396,013 ops/s** | **17.16x** |
+| **Hot LRU Cache** (`functools.lru_cache` vs `ThreadSafeLRUCache`, 16 shards) | 286,566 ops/s | **595,470 ops/s** | **2.08x** |
+
+> **Why such a large gap vs. stdlib?** Under free-threaded Python (`3.13t`/`3.14t`), a single `threading.Lock` (or `functools.lru_cache`'s single global lock) serializes all 8 cores onto one cache line. `AtomicCounter` uses a single hardware atomic instruction, `ConcurrentDict` spreads traffic across 64 cache-line-padded Rust shards, and `ThreadSafeLRUCache` partitions into 16 independent LRU shards with per-key singleflight coalescing and TTL support.
+
+### 2. Pure-Python Fallback vs. Rust `_native` Backend (8 Threads, `PYTHON_GIL=0`)
+
+Run the included benchmark suite on your machine (ideally on free-threaded `python3.13t` / `python3.14t` with `PYTHON_GIL=0` and the Rust backend installed):
 
 ```bash
 # Quick pure-Python run
@@ -187,7 +225,7 @@ python benchmarks/bench_nogil.py --quick --threads 1,2,4
 PYTHON_GIL=0 python3.14t benchmarks/bench_nogil.py --compare-backends --json-out bench_v5.json
 ```
 
-Baseline reference measured on **Windows 11 (12-core CPU), Python 3.14.5 free-threading (`GIL enabled: False`)** comparing Pure Python vs. compiled Rust `_native` (`gil_used = false`) at **8 threads**:
+Baseline reference on **Windows 11 (12-core CPU), Python 3.14.5t (`GIL enabled: False`)** comparing Atomix Pure Python vs. Atomix Rust `_native` (`gil_used = false`) at **8 threads**:
 
 | Workload (8 threads, `PYTHON_GIL=0`) | Pure Python | Rust `_native` | Speedup |
 |---|---:|---:|---:|
