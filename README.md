@@ -23,7 +23,7 @@ Measured on **Python 3.14.5t (`GIL enabled: False`)**, 8 threads (full methodolo
 
 ---
 
-## Installation (18 Prebuilt Wheels on PyPI)
+## Installation (17 Prebuilt Wheels + sdist on PyPI)
 
 ```bash
 pip install atomix-stm

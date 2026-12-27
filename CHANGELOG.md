@@ -38,7 +38,7 @@ All notable changes to this project will be documented in this file.
 - **P2 — Release Matrix & CI Hardening (`.github/workflows/publish.yml`, `ci-wheels.yml`)**:
   - Added native **Linux ARM64 (`aarch64` / `ubuntu-24.04-arm`)** wheels for `3.13`, `3.13t`, `3.14`, `3.14t` (AWS Graviton & Apple Silicon Docker).
   - Removed hardcoded `"5.0.0"` version in pure-Python fallback wheel builders (now dynamically read via `tomllib`).
-  - Increased macOS wheel timeout to 30 minutes, removed `continue-on-error: true` so releases never silently omit `cp313t` macOS ARM64 wheels, and added per-wheel isolated (`python -I -m pytest`) smoke + test gates before PyPI upload.
+  - Increased macOS wheel timeout to 60 minutes, removed `continue-on-error: true` so releases never silently omit `cp313t` macOS ARM64 wheels, and added per-wheel isolated (`python -I -m pytest`) smoke + test gates before PyPI upload.
 - **P2 — `run_concurrent()` Exception Propagation**:
   - `run_concurrent()` now propagates task exceptions instead of silently swallowing them and returning `None`.
 - **P3 — Concurrency, Primitives, API & Cleanups**:
