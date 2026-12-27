@@ -1,4 +1,4 @@
-"""Compatibility shim for Atomix v5.0.1.
+"""Compatibility shim for Atomix v5.0.2.
 
 Exposes the primary STM types, functions, exception classes, utility managers,
 and v5.0 free-threading/asyncio primitives to preserve 100% backward compatibility.
@@ -95,7 +95,7 @@ FastTransientHashMap = (
     else TransientHashMap
 )
 
-__version__ = "5.0.1"
+__version__ = "5.0.2"
 
 __all__ = [
     "HAS_NATIVE",

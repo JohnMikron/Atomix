@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 
 from atomix_stm import (
     Atom,
+    CommitException,
     ConflictException,
     Ref,
     RetryException,
@@ -105,10 +106,14 @@ def run_sample_monitor() -> None:
             account_b.set(val_b + 100)
 
         transfer()
-    except ConflictException as e:
-        monitor.record_conflict(e)
-    except RetryException as e:
-        monitor.record_retry(e)
+    except CommitException as e:
+        cause = e.__cause__
+        if isinstance(cause, ConflictException):
+            monitor.record_conflict(cause)
+        elif isinstance(cause, RetryException):
+            monitor.record_retry(cause)
+        else:
+            logger.error("Transaction failed to commit: %s", e)
     except TimeoutException as e:
         logger.error("Transaction timed out: %s", e)
 

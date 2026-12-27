@@ -1,4 +1,4 @@
-# Atomix Architecture & Concurrency Internals (v5.0.1)
+# Atomix Architecture & Concurrency Internals (v5.0.2)
 
 This document explains the internal concurrency protocols, memory-safety guarantees, and Rust/Python design boundaries inside Atomix.
 

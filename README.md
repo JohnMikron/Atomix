@@ -1,4 +1,4 @@
-# Atomix v5.0.1
+# Atomix v5.0.2
 
 **Rust-accelerated Free-Threading Concurrency Primitives (`ConcurrentDict`, `AtomicCounter`, Sharded Singleflight LRU, `asyncio` Bridge) + Deadlock-Free TL2/MVCC STM for Python 3.13+ / 3.14+ (`gil_used = false`)**
 
@@ -14,12 +14,12 @@ Atomix eliminates single-lock bottlenecks in free-threaded Python (`3.13t` / `3.
 
 Measured on **Python 3.14.5t (`GIL enabled: False`)**, 8 threads (full methodology & Pure-Python vs. Rust breakdown in [docs/BENCHMARKS.md](https://github.com/JohnMikron/Atomix/blob/main/docs/BENCHMARKS.md)):
 
-| Workload (8 threads, `PYTHON_GIL=0`) | Python stdlib | Atomix v5.0.1 | Speedup |
+| Workload (8 threads, `PYTHON_GIL=0`) | Python stdlib | Atomix v5.0.2 | Speedup |
 |---|---:|---:|---:|
-| **Shared Counter** (`Lock + int` vs `AtomicCounter` Rust) | 167,573 ops/s | **2,295,397 ops/s** | **13.70x** |
-| **Shared Map 80R/20W** (`Lock + dict` vs `ConcurrentDict` Rust) | 137,210 ops/s | **2,111,558 ops/s** | **15.39x** |
-| **Shared Map 50R/50W** (`Lock + dict` vs `ConcurrentDict` Rust) | 139,593 ops/s | **2,396,013 ops/s** | **17.16x** |
-| **Hot LRU Cache** (`functools.lru_cache` vs `ThreadSafeLRUCache`) | 286,566 ops/s | **595,470 ops/s** | **2.08x** |
+| **Shared Counter** (`Lock + int` vs `AtomicCounter` Rust) | 190,433 ops/s | **2,254,164 ops/s** | **11.84x** |
+| **Shared Map 80R/20W** (`Lock + dict` vs `ConcurrentDict` Rust) | 195,303 ops/s | **2,671,206 ops/s** | **13.68x** |
+| **Shared Map 50R/50W** (`Lock + dict` vs `ConcurrentDict` Rust) | 145,636 ops/s | **2,024,315 ops/s** | **13.90x** |
+| **Hot LRU Cache** (`functools.lru_cache` vs `ThreadSafeLRUCache`) | 364,124 ops/s | **579,746 ops/s** | **1.59x** |
 
 ---
 
@@ -35,7 +35,7 @@ Ships **16 prebuilt `gil_used=false` native Rust wheels** covering `3.13`, `3.13
 from atomix_stm import get_backend_info
 
 print(get_backend_info())
-# {'backend': 'rust', 'crate_version': '5.0.1', 'extension_gil_used': False,
+# {'backend': 'rust', 'crate_version': '5.0.2', 'extension_gil_used': False,
 #  'runtime_gil_enabled': False, 'free_threading_safe': True, 'hardware_atomics': True}
 ```
 
@@ -99,9 +99,9 @@ transfer(200)  # 800, 700
 
 | Workload | Recommended Tool | Backend | Why |
 |---|---|---|---|
-| Shared counter / flag | `AtomicCounter` / `AtomicBool` | **Rust** | Hardware atomics (**13.7x** vs `Lock + int`). |
-| Concurrent dictionary | `ConcurrentDict` | **Rust** | 64-way sharding, safe iteration, atomic `compute`/`CAS` (**15x–17x** vs `Lock + dict`). |
-| Hot multi-threaded cache with TTL | `ThreadSafeLRUCache` | Pure Python | 16 shards + singleflight + TTL (**2.08x** vs `functools.lru_cache`). |
+| Shared counter / flag | `AtomicCounter` / `AtomicBool` | **Rust** | Hardware atomics (**11.84x** vs `Lock + int`). |
+| Concurrent dictionary | `ConcurrentDict` | **Rust** | 64-way sharding, safe iteration, atomic `compute`/`CAS` (**13.7x–13.9x** vs `Lock + dict`). |
+| Hot multi-threaded cache with TTL | `ThreadSafeLRUCache` | Pure Python + Rust atomics | 16 shards + singleflight + TTL (**1.59x** vs `functools.lru_cache`). |
 | Multi-object invariants | `Ref` + `@atomically` / `async_atomically` | Python + Rust clock | Deadlock-free TL2 + MVCC snapshots + rollback & savepoints. |
 | Single 2-lock critical section needing peak raw ops/s | Ordered `threading.Lock` | stdlib | Manual locks beat Python-level STM closures on raw throughput. |
 | Durable ACID across restarts/processes | SQLite / PostgreSQL / Redis | External | Atomix is strictly in-memory concurrency. |

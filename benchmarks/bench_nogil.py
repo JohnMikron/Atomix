@@ -12,6 +12,7 @@ Run examples:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import platform
@@ -33,6 +34,7 @@ from atomix_stm import (
     PersistentVector,
     RWLock,
     Ref,
+    ThreadSafeLRUCache,
     dosync,
     get_backend_info,
     reset_stm,
@@ -443,6 +445,71 @@ def bench_atomic_counter(
     return results
 
 
+def bench_lru_cache(thread_counts: List[int], ops_per_thread: int) -> Dict[str, Any]:
+    """
+    Scenario 3c: ThreadSafeLRUCache (16 shards) vs functools.lru_cache under contention.
+    """
+    _print_header(
+        f"3c. ThreadSafeLRUCache vs functools.lru_cache ({ops_per_thread:,} ops/thread, 2,048 maxsize)"
+    )
+    print(
+        f"{'Threads':>7} | {'ThreadSafeLRU ops/s':>19} | {'functools.lru ops/s':>19} | {'Speedup':>9}"
+    )
+    print("-" * 78)
+    results: Dict[str, Any] = {}
+
+    for nt in thread_counts:
+        plans: List[List[int]] = []
+        for tid in range(nt):
+            rng = random.Random(30_000 + tid)
+            plans.append([rng.randrange(1500) for _ in range(ops_per_thread)])
+
+        @functools.lru_cache(maxsize=2048)
+        def _std_lru(k: int) -> int:
+            return k * 2
+
+        for i in range(1500):
+            _std_lru(i)
+
+        def _std_worker(tid: int, barrier: threading.Barrier) -> int:
+            local = plans[tid]
+            barrier.wait()
+            for k in local:
+                _ = _std_lru(k)
+            return len(local)
+
+        t_std, n_std = _run_threaded(nt, _std_worker)
+        std_tps = n_std / t_std
+
+        ts_lru: ThreadSafeLRUCache[int, int] = ThreadSafeLRUCache(
+            maxsize=2048, num_shards=16
+        )
+        for i in range(1500):
+            ts_lru.put(i, i * 2)
+
+        def _ts_worker(tid: int, barrier: threading.Barrier) -> int:
+            local = plans[tid]
+            barrier.wait()
+            for k in local:
+                v = ts_lru.get(k)
+                if v is None:
+                    ts_lru.put(k, k * 2)
+            return len(local)
+
+        t_ts, n_ts = _run_threaded(nt, _ts_worker)
+        ts_tps = n_ts / t_ts
+
+        speedup = ts_tps / std_tps if std_tps > 0 else 0.0
+        print(f"{nt:>7} | {ts_tps:>19,.0f} | {std_tps:>19,.0f} | {speedup:>8.2f}x")
+        results[str(nt)] = {
+            "threadsafe_lru_ops_s": ts_tps,
+            "functools_lru_ops_s": std_tps,
+            "speedup": speedup,
+        }
+
+    return results
+
+
 def bench_persistent_structures(sizes: List[int]) -> Dict[str, Any]:
     """
     Scenario 4: PersistentVector / TransientVector & PersistentHashMap / TransientHashMap
@@ -617,10 +684,46 @@ def run_backend_comparison(thread_counts: List[int], quick: bool) -> None:
             py_res["atomic_counter"][max_t]["atomic_counter_ops_s"],
             rs_res["atomic_counter"][max_t]["atomic_counter_ops_s"],
         ),
+        (
+            "ThreadSafeLRUCache (ops/s)",
+            py_res["lru_cache"][max_t]["threadsafe_lru_ops_s"],
+            rs_res["lru_cache"][max_t]["threadsafe_lru_ops_s"],
+        ),
     ]
     for name, pv, rv in rows:
         sp = rv / pv if pv > 0 else 0.0
         print(f"{name:<38} | {pv:>14,.0f} | {rv:>14,.0f} | {sp:>8.2f}x")
+
+    _print_header(f"6. Atomix Rust vs. Python stdlib Summary ({max_t} Threads)")
+    print(
+        f"{'Workload':<38} | {'Python stdlib':>14} | {'Atomix Rust':>14} | {'Speedup':>9}"
+    )
+    print("-" * 78)
+    std_rows = [
+        (
+            "AtomicCounter vs Lock+int",
+            rs_res["atomic_counter"][max_t]["lock_int_ops_s"],
+            rs_res["atomic_counter"][max_t]["atomic_counter_ops_s"],
+        ),
+        (
+            "ConcurrentDict 80R/20W vs Lock+dict",
+            rs_res["cdict_80_20"][max_t]["locked_dict_ops_s"],
+            rs_res["cdict_80_20"][max_t]["concurrent_dict_ops_s"],
+        ),
+        (
+            "ConcurrentDict 50R/50W vs Lock+dict",
+            rs_res["cdict_50_50"][max_t]["locked_dict_ops_s"],
+            rs_res["cdict_50_50"][max_t]["concurrent_dict_ops_s"],
+        ),
+        (
+            "ThreadSafeLRUCache vs functools.lru",
+            rs_res["lru_cache"][max_t]["functools_lru_ops_s"],
+            rs_res["lru_cache"][max_t]["threadsafe_lru_ops_s"],
+        ),
+    ]
+    for name, sv, av in std_rows:
+        sp = av / sv if sv > 0 else 0.0
+        print(f"{name:<38} | {sv:>14,.0f} | {av:>14,.0f} | {sp:>8.2f}x")
 
 
 def main() -> None:
@@ -682,6 +785,7 @@ def main() -> None:
     mvcc_ops = 1_000 if args.quick else 5_000
     dict_ops = 5_000 if args.quick else 50_000
     counter_ops = 10_000 if args.quick else 100_000
+    lru_ops = 10_000 if args.quick else 60_000
     struct_sizes = [10_000] if args.quick else [10_000, 100_000]
 
     report: Dict[str, Any] = {"meta": meta}
@@ -690,6 +794,7 @@ def main() -> None:
     report["cdict_80_20"] = bench_concurrent_dict(thread_counts, dict_ops, write_pct=20)
     report["cdict_50_50"] = bench_concurrent_dict(thread_counts, dict_ops, write_pct=50)
     report["atomic_counter"] = bench_atomic_counter(thread_counts, counter_ops)
+    report["lru_cache"] = bench_lru_cache(thread_counts, lru_ops)
     report["persistent"] = bench_persistent_structures(struct_sizes)
 
     if args.json_out:

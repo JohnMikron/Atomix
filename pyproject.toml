@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "atomix-stm"
-version = "5.0.1"
+version = "5.0.2"
 authors = [
   { name = "JohnMikron", email = "103851570+JohnMikron@users.noreply.github.com" },
 ]

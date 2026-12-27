@@ -2,8 +2,6 @@ name: CI & Wheels (Python 3.13 / 3.13t / 3.14 / 3.14t)
 
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
 
 concurrency:
   group: ci-wheels-${{ github.ref }}

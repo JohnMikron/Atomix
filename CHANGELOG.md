@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.0.2] - 2026-12-27
+
+### Added
+- **Layered Documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/BENCHMARKS.md`)**: Streamlined `README.md` into a concise landing page with absolute GitHub URLs (zero 404s on PyPI), moved deep concurrency internals to `docs/ARCHITECTURE.md`, and published unified, reproducible benchmark tables in `docs/BENCHMARKS.md`.
+- **Reproducible `ThreadSafeLRUCache` Benchmark (`benchmarks/bench_nogil.py`)**: Added `bench_lru_cache()` (`ThreadSafeLRUCache` vs. `functools.lru_cache`) and an automated **Atomix Rust vs. Python stdlib** summary table to `--compare-backends`.
+
+### Fixed
+- **Rewrote `docs/TUTORIAL.md` for v5**: Replaced outdated v3 `Atom`-inside-`dosync` and `retry()` polling examples with accurate v5 drop-in primitives (`ConcurrentDict`, `AtomicCounter`, `ThreadSafeLRUCache`), `Ref` + `@atomically` + `savepoint()` + deferred `@io`/`on_commit()`, and `asyncio` bridge walkthroughs; removed broken `fastapi_app.py` link.
+- **`examples/ecosystem/monitoring.py`**: Caught `CommitException` (inspecting `__cause__`) outside `@atomically` instead of unreachable `ConflictException`/`RetryException` handlers.
+- **Release CI Efficiency (`.github/workflows/ci-wheels.yml`)**: Removed duplicate `push: tags: ["v*"]` trigger so `Publish to PyPI` has full macOS runner capacity without contention.
+
 ## [5.0.1] - 2026-12-24
 
 ### Fixed
