@@ -1,18 +1,19 @@
 import json
+import random
 import threading
 import time
-import random
-from typing import Callable, Generic, Optional, TypeVar, Tuple, List, Any, Type, cast
-from .versioning import VersionStamp, _get_current_transaction
-from .exceptions import (
-    ValidationException,
-    InvariantViolationException,
-    HistoryExpiredException,
-    CommitException,
-    TimeoutException,
-)
+from typing import Any, Callable, Generic, Optional, TypeVar, cast
+
 from .coordinator import TransactionCoordinator, logger
+from .exceptions import (
+    CommitException,
+    HistoryExpiredException,
+    InvariantViolationException,
+    TimeoutException,
+    ValidationException,
+)
 from .locks import SeqLock
+from .versioning import VersionStamp, _get_current_transaction
 
 T = TypeVar("T")
 
@@ -20,7 +21,7 @@ T = TypeVar("T")
 class RefIdentity:
     """Unique identity for a transactional Ref."""
 
-    __slots__ = ("id", "created_at", "name")
+    __slots__ = ("created_at", "id", "name")
 
     def __init__(self, id: int, created_at: float, name: Optional[str] = None) -> None:
         self.id = id
@@ -36,22 +37,22 @@ class Ref(Generic[T]):
 
     __slots__ = (
         "__weakref__",
-        "_identity",
-        "_value",
-        "_version",
-        "_history",
-        "_lock",
+        "_access_time",
         "_commit_lock_owner",
         "_coordinator",
-        "_validators",
-        "_watchers",
+        "_history",
+        "_identity",
+        "_invariant",
+        "_json_encoder",
+        "_lock",
         "_max_history",
         "_min_history",
-        "_watcher_lock",
-        "_invariant",
-        "_access_time",
         "_seqlock",
-        "_json_encoder",
+        "_validators",
+        "_value",
+        "_version",
+        "_watcher_lock",
+        "_watchers",
     )
 
     def __init__(
@@ -68,13 +69,13 @@ class Ref(Generic[T]):
         self._identity = RefIdentity(id=ref_id, created_at=time.time(), name=name)
         self._value = value
         self._version = self._coordinator.create_version_stamp(0)
-        self._history: List[Tuple[VersionStamp, T]] = []
+        self._history: list[tuple[VersionStamp, T]] = []
         self._min_history = min_history
         self._max_history = max_history
         self._lock = threading.RLock()
         self._commit_lock_owner: int = 0
         self._seqlock = SeqLock(value)
-        self._validators: List[Callable[[T], bool]] = []
+        self._validators: list[Callable[[T], bool]] = []
         if validator:
             self._validators.append(validator)
         self._watchers: dict[str, Callable[[T, T], None]] = {}
@@ -111,9 +112,7 @@ class Ref(Generic[T]):
         if self._version != expected_version:
             return False
         owner2 = self._commit_lock_owner
-        if owner2 != 0 and owner2 != tx_id:
-            return False
-        return True
+        return not (owner2 != 0 and owner2 != tx_id)
 
     def _validate_snapshot_read(
         self,
@@ -149,7 +148,7 @@ class Ref(Generic[T]):
         with self._lock:
             return self._value
 
-    def _read_at_version(self, version: VersionStamp) -> Tuple[T, VersionStamp]:
+    def _read_at_version(self, version: VersionStamp) -> tuple[T, VersionStamp]:
         with self._lock:
             if self._version.logical_time <= version.logical_time:
                 return self._value, self._version
@@ -261,7 +260,7 @@ class Ref(Generic[T]):
     def alter(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         tx = _get_current_transaction()
         if tx is None:
-            result: List[Optional[T]] = [None]
+            result: list[Optional[T]] = [None]
             from .api import atomically
 
             @atomically
@@ -308,7 +307,7 @@ class Ref(Generic[T]):
 
     @classmethod
     def from_json(
-        cls: Type["Ref[T]"], json_str: str, decoder: Optional[Callable[[Any], T]] = None
+        cls: type["Ref[T]"], json_str: str, decoder: Optional[Callable[[Any], T]] = None
     ) -> "Ref[T]":
         decoded = json.loads(json_str)
         if decoder:
@@ -329,11 +328,11 @@ class Atom(Generic[T]):
     """Atomic reference wrapper powered by SeqLock (or Rust NativeSeqLock)."""
 
     __slots__ = (
+        "_json_encoder",
         "_seqlock",
         "_validator",
-        "_watchers",
         "_watcher_lock",
-        "_json_encoder",
+        "_watchers",
     )
 
     def __init__(
@@ -410,7 +409,7 @@ class Atom(Generic[T]):
 
     @classmethod
     def from_json(
-        cls: Type["Atom[T]"],
+        cls: type["Atom[T]"],
         json_str: str,
         decoder: Optional[Callable[[Any], T]] = None,
     ) -> "Atom[T]":

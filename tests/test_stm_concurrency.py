@@ -1,5 +1,6 @@
 import threading
 import unittest
+
 from atomix_stm import Ref, atomically
 
 

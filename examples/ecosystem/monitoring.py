@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from atomix_stm import (
     Atom,
@@ -36,7 +36,7 @@ class STMMonitor:
         self._is_active = Atom(True)
         self._total_observed_conflicts = Ref(0, name="monitor_conflicts")
         self._total_observed_retries = Ref(0, name="monitor_retries")
-        self._last_snapshot: Ref[Optional[Dict[str, Any]]] = Ref(
+        self._last_snapshot: Ref[Optional[dict[str, Any]]] = Ref(
             None, name="monitor_last_snapshot"
         )
 
@@ -62,10 +62,10 @@ class STMMonitor:
 
         _inc_retry()
 
-    def sample_metrics(self) -> Dict[str, Any]:
+    def sample_metrics(self) -> dict[str, Any]:
         """Collect current STM runtime metrics and update internal telemetry snapshot."""
         stats = get_stm_stats()
-        enriched: Dict[str, Any] = {
+        enriched: dict[str, Any] = {
             "timestamp": time.time(),
             "core_stats": stats,
             "monitored_conflicts": self._total_observed_conflicts.deref(),

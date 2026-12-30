@@ -3,15 +3,15 @@ Atomix — Regression Test Suite for Locks and Thread Safety
 ==========================================================
 """
 
-import unittest
+import inspect
+import re
 import threading
 import time
-import re
-import inspect
+import unittest
 
 from atomix_stm import (
-    Ref,
     Atom,
+    Ref,
     TimeoutException,
 )
 from atomix_stm.core import (
@@ -186,17 +186,17 @@ class TestVersionConsistency(unittest.TestCase):
     """Version should be current across all files."""
 
     def test_version_is_current(self):
-        self.assertEqual(__version__, "5.0.2")
+        self.assertEqual(__version__, "5.1.0")
 
     def test_init_version(self):
         import atomix_stm
 
-        self.assertEqual(atomix_stm.__version__, "5.0.2")
+        self.assertEqual(atomix_stm.__version__, "5.1.0")
 
     def test_docstring_version(self):
         import atomix_stm.core as core_module
 
-        self.assertIn("5.0.2", core_module.__doc__)
+        self.assertIn("5.1.0", core_module.__doc__)
 
 
 if __name__ == "__main__":

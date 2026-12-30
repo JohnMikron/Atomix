@@ -3,22 +3,22 @@ Atomix — Hardening Regression Test Suite
 ========================================
 """
 
+import inspect
 import io
 import logging
 import os
+import threading
 import time
 import unittest
-import inspect
-import threading
 
 from atomix_stm import Ref, dosync, get_stm_stats, reset_stm
 from atomix_stm.core import (
     STMReaper,
     TransactionCoordinator,
-    _safe_log_info,
     _safe_log_debug,
-    _safe_log_warning,
     _safe_log_error,
+    _safe_log_info,
+    _safe_log_warning,
 )
 
 
@@ -171,7 +171,8 @@ class TestReaperShutdownNoIOError(unittest.TestCase):
     def test_cleanup_with_closed_stderr_does_not_raise(self):
         """``_cleanup`` is registered with atexit and runs late in shutdown;
         it must also tolerate a closed logging stream."""
-        from atomix_stm.core import _cleanup, logger as stm_logger
+        from atomix_stm.core import _cleanup
+        from atomix_stm.core import logger as stm_logger
 
         target = None
         for h in stm_logger.handlers:
@@ -294,7 +295,7 @@ class TestConcurrencyModelDocumentation(unittest.TestCase):
         readme = os.path.join(os.path.dirname(os.path.dirname(__file__)), "README.md")
         if not os.path.exists(readme):
             self.skipTest("README.md not found")
-        with open(readme, "r", encoding="utf-8") as f:
+        with open(readme, encoding="utf-8") as f:
             text = f.read()
         self.assertNotIn("No-GIL Optimized", text)
 

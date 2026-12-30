@@ -1,38 +1,35 @@
 import functools
 import json
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import (
     Any,
     Callable,
-    Dict,
+    Generic,
     Iterator,
     Optional,
     TypeVar,
-    Generic,
-    List,
-    Tuple,
     cast,
 )
-from contextlib import contextmanager
-from pathlib import Path
 
+from .coordinator import NO_GIL_ENABLED, PY_VERSION, TransactionCoordinator, logger
+from .exceptions import (
+    CommitException,
+    ConflictException,
+    HistoryExpiredException,
+    RetryException,
+    STMException,
+)
+from .ref import Atom, Ref
+from .transaction import SavepointContext, Transaction
 from .versioning import (
     TransactionState,
     VersionStamp,
     _get_current_transaction,
     _set_current_transaction,
 )
-from .exceptions import (
-    STMException,
-    RetryException,
-    ConflictException,
-    CommitException,
-    HistoryExpiredException,
-)
-from .coordinator import TransactionCoordinator, logger, PY_VERSION, NO_GIL_ENABLED
-from .transaction import Transaction, SavepointContext
-from .ref import Ref, Atom
 
 R = TypeVar("R")
 T = TypeVar("T")
@@ -244,7 +241,7 @@ def io(func: Callable[..., R]) -> Callable[..., Optional[R]]:
     return wrapper
 
 
-def get_stm_stats() -> Dict[str, Any]:
+def get_stm_stats() -> dict[str, Any]:
     coordinator = TransactionCoordinator()
     return {
         "timestamp": time.time(),
@@ -285,7 +282,7 @@ class Snapshot(Generic[T]):
         return f"Snapshot(ref={self.ref_id}, version={self.version.logical_time})"
 
 
-def get_history(ref: Ref[T], limit: int = 10) -> List[Snapshot[T]]:
+def get_history(ref: Ref[T], limit: int = 10) -> list[Snapshot[T]]:
     """Get ref history."""
     if limit <= 0:
         return []
@@ -323,20 +320,28 @@ def get_snapshot_at(ref: Ref[T], logical_time: int) -> Optional[Snapshot[T]]:
 
 
 def run_concurrent(
-    funcs: List[Callable[[], R]], max_workers: Optional[int] = None
-) -> List[R]:
-    """Run functions concurrently and propagate any task exception."""
+    funcs: list[Callable[[], R]],
+    max_workers: Optional[int] = None,
+    *,
+    return_exceptions: bool = False,
+) -> list[Any]:
+    """
+    Run functions concurrently.
+
+    By default propagates the first task exception (`return_exceptions=False`).
+    When `return_exceptions=True`, stores caught exceptions in their result slots.
+    """
     import concurrent.futures
 
     if not funcs:
         return []
     max_workers = max_workers or len(funcs)
-    results: List[Any] = [None] * len(funcs)
+    results: list[Any] = [None] * len(funcs)
     first_exc: Optional[Exception] = None
 
     def run_one(
         idx: int, func: Callable[[], R]
-    ) -> Tuple[int, Any, Optional[Exception]]:
+    ) -> tuple[int, Any, Optional[Exception]]:
         try:
             return idx, func(), None
         except Exception as e:
@@ -347,12 +352,15 @@ def run_concurrent(
 
         for future in concurrent.futures.as_completed(futures):
             idx, result, exc = future.result()
-            results[idx] = result
             if exc is not None:
                 logger.error(f"Task {idx} failed: {exc}")
-                if first_exc is None:
+                if return_exceptions:
+                    results[idx] = exc
+                elif first_exc is None:
                     first_exc = exc
+            else:
+                results[idx] = result
 
-    if first_exc is not None:
+    if first_exc is not None and not return_exceptions:
         raise first_exc
-    return cast(List[R], results)
+    return results

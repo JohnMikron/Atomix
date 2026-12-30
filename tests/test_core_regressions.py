@@ -3,17 +3,17 @@ Atomix — Regression Test Suite for Core Primitives and Layout
 =============================================================
 """
 
-import unittest
-import threading
-import re
 import os
+import re
+import threading
+import unittest
 
 from atomix_stm import (
-    Ref,
     Atom,
+    Ref,
+    ValidationException,
     dosync,
     transaction,
-    ValidationException,
 )
 from atomix_stm.core import (
     __version__,
@@ -24,32 +24,32 @@ class TestCoreVersionConsistency(unittest.TestCase):
     """Module docstring, __version__, and pyproject must all agree."""
 
     def test_version_string_is_5_0_0(self):
-        """__version__ should be '5.0.2'."""
-        self.assertEqual(__version__, "5.0.2")
+        """__version__ should be '5.1.0'."""
+        self.assertEqual(__version__, "5.1.0")
 
     def test_init_version_matches(self):
         """atomix_stm.__version__ should match core.__version__."""
         import atomix_stm
 
-        self.assertEqual(atomix_stm.__version__, "5.0.2")
+        self.assertEqual(atomix_stm.__version__, "5.1.0")
 
     def test_docstring_contains_correct_version(self):
-        """Module docstring should reference v5.0.2."""
+        """Module docstring should reference v5.1.0."""
         import atomix_stm.core as core_module
 
         docstring = core_module.__doc__
         self.assertIsNotNone(docstring)
-        self.assertIn("5.0.2", docstring)
+        self.assertIn("5.1.0", docstring)
 
     def test_pyproject_version(self):
-        """pyproject.toml should contain version = '5.0.2'."""
+        """pyproject.toml should contain version = '5.1.0'."""
         pyproject_path = os.path.join(
             os.path.dirname(os.path.dirname(__file__)), "pyproject.toml"
         )
         if os.path.exists(pyproject_path):
-            with open(pyproject_path, "r") as f:
+            with open(pyproject_path) as f:
                 content = f.read()
-            self.assertIn('version = "5.0.2"', content)
+            self.assertIn('version = "5.1.0"', content)
 
 
 class TestCoreTypeIgnores(unittest.TestCase):
@@ -66,7 +66,7 @@ class TestCoreTypeIgnores(unittest.TestCase):
         source_file = core_module.__file__
         self.assertIsNotNone(source_file)
 
-        with open(source_file, "r", encoding="utf-8") as f:
+        with open(source_file, encoding="utf-8") as f:
             lines = f.readlines()
 
         floating_lines = []
@@ -96,6 +96,7 @@ class TestCoreCleanupExceptionHandling(unittest.TestCase):
     def test_no_bare_except_in_cleanup(self):
         """Scan _cleanup function source for bare except: statements."""
         import inspect
+
         from atomix_stm.core import _cleanup
 
         source = inspect.getsource(_cleanup)

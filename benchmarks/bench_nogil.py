@@ -21,19 +21,19 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable
 
 import atomix_stm
 from atomix_stm import (
-    AtomicCounter,
     BACKEND_NAME,
+    HAS_NATIVE,
+    AtomicCounter,
     ConcurrentDict,
     FastPersistentHashMap,
-    HAS_NATIVE,
     PersistentHashMap,
     PersistentVector,
-    RWLock,
     Ref,
+    RWLock,
     ThreadSafeLRUCache,
     dosync,
     get_backend_info,
@@ -49,11 +49,11 @@ def _gil_enabled() -> bool:
 def _run_threaded(
     n_threads: int,
     worker_fn: Callable[[int, threading.Barrier], int],
-) -> Tuple[float, int]:
+) -> tuple[float, int]:
     """Run `worker_fn(tid, barrier)` across `n_threads` synchronized by a Barrier."""
     barrier = threading.Barrier(n_threads)
     counts = [0] * n_threads
-    errors: List[BaseException] = []
+    errors: list[BaseException] = []
 
     def _target(tid: int) -> None:
         try:
@@ -80,8 +80,8 @@ def _print_header(title: str) -> None:
 
 
 def bench_bank_transfers(
-    thread_counts: List[int], ops_per_thread: int
-) -> Dict[str, Any]:
+    thread_counts: list[int], ops_per_thread: int
+) -> dict[str, Any]:
     """
     Scenario 1: 1,000-Account Bank Transfers (2-Ref Atomic Transfers).
     Compares:
@@ -103,11 +103,11 @@ def bench_bank_transfers(
     )
     print("-" * 78)
 
-    results: Dict[str, Any] = {}
+    results: dict[str, Any] = {}
 
     for nt in thread_counts:
         # Pre-generate deterministic transfer pairs per thread to avoid measuring RNG overhead
-        pairs_by_tid: List[List[Tuple[int, int]]] = []
+        pairs_by_tid: list[list[tuple[int, int]]] = []
         for tid in range(nt):
             rng = random.Random(10_000 + tid)
             pairs = []
@@ -154,10 +154,9 @@ def bench_bank_transfers(
             barrier.wait()
             for a, b in local_pairs:
                 lo, hi = (a, b) if a < b else (b, a)
-                with ord_locks[lo]:
-                    with ord_locks[hi]:
-                        ord_balances[a] -= 1
-                        ord_balances[b] += 1
+                with ord_locks[lo], ord_locks[hi]:
+                    ord_balances[a] -= 1
+                    ord_balances[b] += 1
             return len(local_pairs)
 
         t_ord, ops_ord = _run_threaded(nt, _ord_worker)
@@ -197,8 +196,8 @@ def bench_bank_transfers(
 
 
 def bench_read_heavy_mvcc(
-    thread_counts: List[int], ops_per_thread: int
-) -> Dict[str, Any]:
+    thread_counts: list[int], ops_per_thread: int
+) -> dict[str, Any]:
     """
     Scenario 2: 90% Consistent Multi-Key Reads / 10% Multi-Key Writes.
     Reads 4 related config entries atomically (must observe consistent version).
@@ -213,7 +212,7 @@ def bench_read_heavy_mvcc(
     )
     print("-" * 78)
 
-    results: Dict[str, Any] = {}
+    results: dict[str, Any] = {}
     stm_1t = 0.0
 
     for nt in thread_counts:
@@ -309,8 +308,8 @@ def bench_read_heavy_mvcc(
 
 
 def bench_concurrent_dict(
-    thread_counts: List[int], ops_per_thread: int, write_pct: int
-) -> Dict[str, Any]:
+    thread_counts: list[int], ops_per_thread: int, write_pct: int
+) -> dict[str, Any]:
     """
     Scenario 3: ConcurrentDict vs dict + threading.Lock (80/20 and 50/50 mixes).
     """
@@ -327,11 +326,11 @@ def bench_concurrent_dict(
 
     keyspace = 10_000
     keys = [f"key_{i}" for i in range(keyspace)]
-    results: Dict[str, Any] = {}
+    results: dict[str, Any] = {}
     cd_1t = 0.0
 
     for nt in thread_counts:
-        patterns: List[List[Tuple[bool, str]]] = []
+        patterns: list[list[tuple[bool, str]]] = []
         for tid in range(nt):
             rng = random.Random(20_000 + tid)
             pat = [
@@ -396,8 +395,8 @@ def bench_concurrent_dict(
 
 
 def bench_atomic_counter(
-    thread_counts: List[int], ops_per_thread: int
-) -> Dict[str, Any]:
+    thread_counts: list[int], ops_per_thread: int
+) -> dict[str, Any]:
     """
     Bonus Scenario: AtomicCounter vs Lock-guarded int counter under contention.
     """
@@ -406,7 +405,7 @@ def bench_atomic_counter(
         f"{'Threads':>7} | {'AtomicCounter ops/s':>19} | {'Lock int ops/s':>15} | {'Speedup':>9}"
     )
     print("-" * 78)
-    results: Dict[str, Any] = {}
+    results: dict[str, Any] = {}
 
     for nt in thread_counts:
         ac = AtomicCounter(0)
@@ -445,7 +444,7 @@ def bench_atomic_counter(
     return results
 
 
-def bench_lru_cache(thread_counts: List[int], ops_per_thread: int) -> Dict[str, Any]:
+def bench_lru_cache(thread_counts: list[int], ops_per_thread: int) -> dict[str, Any]:
     """
     Scenario 3c: ThreadSafeLRUCache (16 shards) vs functools.lru_cache under contention.
     """
@@ -456,10 +455,10 @@ def bench_lru_cache(thread_counts: List[int], ops_per_thread: int) -> Dict[str, 
         f"{'Threads':>7} | {'ThreadSafeLRU ops/s':>19} | {'functools.lru ops/s':>19} | {'Speedup':>9}"
     )
     print("-" * 78)
-    results: Dict[str, Any] = {}
+    results: dict[str, Any] = {}
 
     for nt in thread_counts:
-        plans: List[List[int]] = []
+        plans: list[list[int]] = []
         for tid in range(nt):
             rng = random.Random(30_000 + tid)
             plans.append([rng.randrange(1500) for _ in range(ops_per_thread)])
@@ -510,7 +509,7 @@ def bench_lru_cache(thread_counts: List[int], ops_per_thread: int) -> Dict[str, 
     return results
 
 
-def bench_persistent_structures(sizes: List[int]) -> Dict[str, Any]:
+def bench_persistent_structures(sizes: list[int]) -> dict[str, Any]:
     """
     Scenario 4: PersistentVector / TransientVector & PersistentHashMap / TransientHashMap
     scaling at 10,000 and 100,000 operations vs Python list/dict baseline.
@@ -521,9 +520,9 @@ def bench_persistent_structures(sizes: List[int]) -> Dict[str, Any]:
     )
     print("-" * 78)
 
-    results: Dict[str, Any] = {}
+    results: dict[str, Any] = {}
     for n in sizes:
-        res_n: Dict[str, float] = {}
+        res_n: dict[str, float] = {}
 
         # Python list baseline
         t0 = time.perf_counter()
@@ -564,7 +563,7 @@ def bench_persistent_structures(sizes: List[int]) -> Dict[str, Any]:
         # Python dict baseline
         keys = [f"k{i}" for i in range(n)]
         t0 = time.perf_counter()
-        d: Dict[str, int] = {}
+        d: dict[str, int] = {}
         for i, k in enumerate(keys):
             d[k] = i
         dt = time.perf_counter() - t0
@@ -617,7 +616,7 @@ def bench_persistent_structures(sizes: List[int]) -> Dict[str, Any]:
     return results
 
 
-def run_backend_comparison(thread_counts: List[int], quick: bool) -> None:
+def run_backend_comparison(thread_counts: list[int], quick: bool) -> None:
     """
     Scenario 5: Direct side-by-side Pure-Python vs Rust `_native` comparison
     via isolated subprocesses using ATOMIX_DISABLE_NATIVE=1 vs 0.
@@ -634,7 +633,7 @@ def run_backend_comparison(thread_counts: List[int], quick: bool) -> None:
         return
 
     script = os.path.abspath(__file__)
-    outputs: Dict[str, Dict[str, Any]] = {}
+    outputs: dict[str, dict[str, Any]] = {}
     for label, disable in (("python", "1"), ("rust", "0")):
         env = dict(os.environ)
         env["ATOMIX_DISABLE_NATIVE"] = disable
@@ -726,6 +725,212 @@ def run_backend_comparison(thread_counts: List[int], quick: bool) -> None:
         print(f"{name:<38} | {sv:>14,.0f} | {av:>14,.0f} | {sp:>8.2f}x")
 
 
+def run_three_way_stdlib(n_threads: int, quick: bool) -> None:
+    """
+    3-Way Free-Threading Benchmark (Python 3.14t, PYTHON_GIL=0):
+      1. Coarse `threading.Lock + dict/int` / `functools.lru_cache`
+      2. Bare `3.14t dict` (CPython per-object `PyCriticalSection`)
+      3. Atomix v5.1.0 (`NativeConcurrentDict` / `NativeLRUCache` / `AtomicCounter.handle()`)
+    """
+    _print_header(
+        f"3-Way Stdlib Benchmark ({n_threads} Threads, Python {platform.python_version()}, "
+        f"GIL={_gil_enabled()}, Backend={BACKEND_NAME})"
+    )
+    ops_cnt = 40_000 if quick else 100_000
+    ops_dict = 30_000 if quick else 80_000
+    ops_lru = 30_000 if quick else 80_000
+
+    # 1. Counter: Lock+int vs AtomicCounter vs AtomicCounter.handle()
+    lk = threading.Lock()
+    val = [0]
+
+    def _lk_cnt(tid: int, b: threading.Barrier) -> int:
+        b.wait()
+        for _ in range(ops_cnt):
+            with lk:
+                val[0] += 1
+        return ops_cnt
+
+    t, n = _run_threaded(n_threads, _lk_cnt)
+    lock_cnt_tps = n / t
+
+    ac = AtomicCounter(0)
+
+    def _ac_cnt(tid: int, b: threading.Barrier) -> int:
+        b.wait()
+        for _ in range(ops_cnt):
+            ac.inc(1)
+        return ops_cnt
+
+    t, n = _run_threaded(n_threads, _ac_cnt)
+    ac_tps = n / t
+
+    ac_h = AtomicCounter(0)
+
+    def _ach_cnt(tid: int, b: threading.Barrier) -> int:
+        h = ac_h.handle()
+        b.wait()
+        for _ in range(ops_cnt):
+            h.inc(1)
+        return ops_cnt
+
+    t, n = _run_threaded(n_threads, _ach_cnt)
+    ach_tps = n / t
+
+    # 2. Dict 80R/20W and 50R/50W: Lock+dict vs bare 3.14t dict vs Atomix ConcurrentDict
+    keyspace = 4096
+    keys = [f"k_{i}" for i in range(keyspace)]
+    dict_rows: list[tuple[str, float, float, float]] = []
+    for label, write_pct in (
+        ("Map 80R/20W (Read-Mostly)", 20),
+        ("Map 50R/50W (Write-Heavy)", 50),
+    ):
+        plans = [
+            [
+                (rng.randrange(100) < write_pct, keys[rng.randrange(keyspace)])
+                for _ in range(ops_dict)
+            ]
+            for rng in (random.Random(7000 + tid) for tid in range(n_threads))
+        ]
+        d_lk = threading.Lock()
+        d1 = {k: i for i, k in enumerate(keys)}
+
+        def _d1_w(tid: int, b: threading.Barrier) -> int:
+            p = plans[tid]
+            b.wait()
+            for is_w, k in p:
+                with d_lk:
+                    if is_w:
+                        d1[k] = tid
+                    else:
+                        _ = d1.get(k)
+            return len(p)
+
+        t, n = _run_threaded(n_threads, _d1_w)
+        d1_tps = n / t
+
+        d2 = {k: i for i, k in enumerate(keys)}
+
+        def _d2_w(tid: int, b: threading.Barrier) -> int:
+            p = plans[tid]
+            b.wait()
+            for is_w, k in p:
+                if is_w:
+                    d2[k] = tid
+                else:
+                    _ = d2.get(k)
+            return len(p)
+
+        t, n = _run_threaded(n_threads, _d2_w)
+        d2_tps = n / t
+
+        cd = ConcurrentDict({k: i for i, k in enumerate(keys)}, num_shards=64)
+
+        def _cd_w(tid: int, b: threading.Barrier) -> int:
+            p = plans[tid]
+            b.wait()
+            for is_w, k in p:
+                if is_w:
+                    cd[k] = tid
+                else:
+                    _ = cd.get(k)
+            return len(p)
+
+        t, n = _run_threaded(n_threads, _cd_w)
+        cd_tps = n / t
+        dict_rows.append((label, d1_tps, d2_tps, cd_tps))
+
+    # 3. Atomic Read-Modify-Write compute() (bare dict loses updates!)
+    rmw_keys = [f"hot_{i}" for i in range(64)]
+    rmw_ops = 10_000 if quick else 25_000
+    rmw_lk = threading.Lock()
+    rmw_d = {k: 0 for k in rmw_keys}
+
+    def _rmw_lock(tid: int, b: threading.Barrier) -> int:
+        b.wait()
+        for i in range(rmw_ops):
+            k = rmw_keys[(tid + i) & 63]
+            with rmw_lk:
+                rmw_d[k] = rmw_d[k] + 1
+        return rmw_ops
+
+    t, n = _run_threaded(n_threads, _rmw_lock)
+    rmw_lock_tps = n / t
+
+    rmw_cd = ConcurrentDict({k: 0 for k in rmw_keys}, num_shards=64)
+
+    def _rmw_cd_w(tid: int, b: threading.Barrier) -> int:
+        b.wait()
+        for i in range(rmw_ops):
+            k = rmw_keys[(tid + i) & 63]
+            rmw_cd.compute(k, lambda cur: (cur or 0) + 1)
+        return rmw_ops
+
+    t, n = _run_threaded(n_threads, _rmw_cd_w)
+    rmw_cd_tps = n / t
+    assert sum(rmw_cd.values()) == n_threads * rmw_ops
+
+    # 4. Hot Cache: functools.lru_cache vs Atomix NativeLRUCache (SIEVE)
+    lru_plans = [
+        [rng.randrange(1500) for _ in range(ops_lru)]
+        for rng in (random.Random(8000 + tid) for tid in range(n_threads))
+    ]
+
+    @functools.lru_cache(maxsize=2048)
+    def _std_lru(k: int) -> int:
+        return k * 2
+
+    for i in range(1500):
+        _std_lru(i)
+
+    def _std_lru_w(tid: int, b: threading.Barrier) -> int:
+        p = lru_plans[tid]
+        b.wait()
+        for k in p:
+            _ = _std_lru(k)
+        return len(p)
+
+    t, n = _run_threaded(n_threads, _std_lru_w)
+    std_lru_tps = n / t
+
+    ts_lru: ThreadSafeLRUCache[int, int] = ThreadSafeLRUCache(
+        maxsize=2048, num_shards=16, policy="sieve"
+    )
+    for i in range(1500):
+        ts_lru.put(i, i * 2)
+
+    def _ts_lru_w(tid: int, b: threading.Barrier) -> int:
+        p = lru_plans[tid]
+        b.wait()
+        for k in p:
+            _ = ts_lru.get(k)
+        return len(p)
+
+    t, n = _run_threaded(n_threads, _ts_lru_w)
+    ts_lru_tps = n / t
+
+    print(
+        f"{'Workload':<30} | {'Lock+stdlib':>13} | {'Bare 3.14t dict':>15} | {'Atomix v5.1.0':>14} | {'vs Lock':>8}"
+    )
+    print("-" * 92)
+    print(
+        f"{'Counter (shared)':<30} | {lock_cnt_tps:>13,.0f} | {'N/A (race)':>15} | {ac_tps:>14,.0f} | {ac_tps / lock_cnt_tps:>7.2f}x"
+    )
+    print(
+        f"{'Counter (.handle())':<30} | {lock_cnt_tps:>13,.0f} | {'N/A (race)':>15} | {ach_tps:>14,.0f} | {ach_tps / lock_cnt_tps:>7.2f}x"
+    )
+    for label, d1_tps, d2_tps, cd_tps in dict_rows:
+        print(
+            f"{label:<30} | {d1_tps:>13,.0f} | {d2_tps:>15,.0f} | {cd_tps:>14,.0f} | {cd_tps / d1_tps:>7.2f}x"
+        )
+    print(
+        f"{'Atomic RMW (compute)':<30} | {rmw_lock_tps:>13,.0f} | {'UNSAFE (race)':>15} | {rmw_cd_tps:>14,.0f} | {rmw_cd_tps / rmw_lock_tps:>7.2f}x"
+    )
+    print(
+        f"{'Hot Cache (SIEVE vs lru_cache)':<30} | {std_lru_tps:>13,.0f} | {'N/A':>15} | {ts_lru_tps:>14,.0f} | {ts_lru_tps / std_lru_tps:>7.2f}x"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Atomix STM v5.0 No-GIL Benchmark Suite"
@@ -743,11 +948,20 @@ def main() -> None:
         action="store_true",
         help="Run automated Pure Python vs Rust `_native` comparison",
     )
+    parser.add_argument(
+        "--vs-stdlib",
+        action="store_true",
+        help="Run 3-way benchmark: Lock+dict/int vs bare 3.14t dict vs Atomix v5.1.0",
+    )
     parser.add_argument("--json-out", default=None, help="Write JSON report to path")
     parser.add_argument("--json-stdout", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     thread_counts = [int(x.strip()) for x in args.threads.split(",") if x.strip()]
+
+    if args.vs_stdlib:
+        run_three_way_stdlib(max(thread_counts), args.quick)
+        return
 
     if args.compare_backends:
         run_backend_comparison(thread_counts, args.quick)
@@ -788,7 +1002,7 @@ def main() -> None:
     lru_ops = 10_000 if args.quick else 60_000
     struct_sizes = [10_000] if args.quick else [10_000, 100_000]
 
-    report: Dict[str, Any] = {"meta": meta}
+    report: dict[str, Any] = {"meta": meta}
     report["bank"] = bench_bank_transfers(thread_counts, bank_ops)
     report["mvcc_90_10"] = bench_read_heavy_mvcc(thread_counts, mvcc_ops)
     report["cdict_80_20"] = bench_concurrent_dict(thread_counts, dict_ops, write_pct=20)

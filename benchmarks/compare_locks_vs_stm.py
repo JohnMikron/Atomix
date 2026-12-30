@@ -1,6 +1,6 @@
 import threading
 import time
-from typing import List
+
 from atomix_stm import Ref, atomically, transactional
 
 # --- Configuration ---
@@ -48,7 +48,7 @@ def bench_stm_hotspot(num_threads: int, iterations: int = ITERATIONS) -> float:
 
 
 def bench_stm_disjoint(num_threads: int, iterations: int = ITERATIONS) -> float:
-    refs: List[Ref[int]] = [Ref(0) for _ in range(num_threads)]
+    refs: list[Ref[int]] = [Ref(0) for _ in range(num_threads)]
 
     def worker(idx: int) -> None:
         target = refs[idx]

@@ -5,24 +5,21 @@ from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
-    Dict,
-    FrozenSet,
     Generic,
-    List,
-    Optional,
-    Tuple,
-    TypeVar,
     Literal,
+    Optional,
+    TypeVar,
 )
-from .versioning import TransactionState, VersionStamp
+
 from .exceptions import (
-    STMException,
     ConflictException,
-    TimeoutException,
-    TransactionAbortedException,
     RetryException,
     SavepointRollbackException,
+    STMException,
+    TimeoutException,
+    TransactionAbortedException,
 )
+from .versioning import TransactionState, VersionStamp
 
 T = TypeVar("T")
 
@@ -49,8 +46,8 @@ class WriteLogEntry(Generic[T]):
 class CommuteEntry(Generic[T]):
     ref_id: int
     function: Callable[[T], T]
-    args: Tuple[Any, ...]
-    kwargs: Dict[str, Any]
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
 
 
 @dataclass(slots=True)
@@ -58,11 +55,11 @@ class Savepoint:
     """Internal savepoint state for partial rollback within a transaction."""
 
     id: int
-    read_log: Dict[int, ReadLogEntry]
-    write_log: Dict[int, WriteLogEntry[Any]]
-    commutes: Dict[int, List[CommuteEntry[Any]]]
-    post_commit_hooks: List[Callable[[], Any]]
-    touched_refs: Dict[int, Any]
+    read_log: dict[int, ReadLogEntry]
+    write_log: dict[int, WriteLogEntry[Any]]
+    commutes: dict[int, list[CommuteEntry[Any]]]
+    post_commit_hooks: list[Callable[[], Any]]
+    touched_refs: dict[int, Any]
 
 
 class SavepointContext:
@@ -77,12 +74,13 @@ class SavepointContext:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-        if exc_type is not None:
-            if not issubclass(exc_type, (RetryException, ConflictException)):
-                assert self.savepoint is not None
-                self.tx.rollback_to_savepoint(self.savepoint)
-                if issubclass(exc_type, SavepointRollbackException):
-                    return True
+        if exc_type is not None and not issubclass(
+            exc_type, (RetryException, ConflictException)
+        ):
+            assert self.savepoint is not None
+            self.tx.rollback_to_savepoint(self.savepoint)
+            if issubclass(exc_type, SavepointRollbackException):
+                return True
         return False
 
 
@@ -112,11 +110,11 @@ class Transaction:
             self.snapshot_version = coordinator.get_snapshot_version(self.id)
         else:
             self.snapshot_version = coordinator.create_version_stamp(self.id)
-        self._read_log: Dict[int, ReadLogEntry] = {}
-        self._write_log: Dict[int, WriteLogEntry[Any]] = {}
-        self._commutes: Dict[int, List[CommuteEntry[Any]]] = defaultdict(list)
-        self._touched_refs: Dict[int, Any] = {}
-        self._post_commit_hooks: List[Callable[[], Any]] = []
+        self._read_log: dict[int, ReadLogEntry] = {}
+        self._write_log: dict[int, WriteLogEntry[Any]] = {}
+        self._commutes: dict[int, list[CommuteEntry[Any]]] = defaultdict(list)
+        self._touched_refs: dict[int, Any] = {}
+        self._post_commit_hooks: list[Callable[[], Any]] = []
         self._retry_count = 0
         self._lock = threading.RLock()
         self._depth = 0
@@ -284,7 +282,7 @@ class Transaction:
                     value = c.function(value, *c.args, **c.kwargs)
                 return value
 
-    def _prepare_inside_lock(self) -> Tuple[bool, Optional[FrozenSet[int]]]:
+    def _prepare_inside_lock(self) -> tuple[bool, Optional[frozenset[int]]]:
         """
         TL2 validation phase called after all write-set locks are acquired.
 
@@ -316,8 +314,8 @@ class Transaction:
             self._state = TransactionState.PREPARING
 
         commit_start_time = time.time()
-        notifications: List[Callable[[], None]] = []
-        hooks: List[Callable[[], Any]] = []
+        notifications: list[Callable[[], None]] = []
+        hooks: list[Callable[[], Any]] = []
         all_refs: set[int] = set()
 
         try:
@@ -367,7 +365,7 @@ class Transaction:
                     # 3. Validate read-set non-blockingly (abort on locked/modified read ref).
                     # 4. Advance global clock once, apply commutes & writes, release locks.
                     sorted_ref_ids = sorted(write_set)
-                    locked_refs: List[Any] = []
+                    locked_refs: list[Any] = []
 
                     try:
                         for rid in sorted_ref_ids:

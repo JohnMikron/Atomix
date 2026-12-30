@@ -68,7 +68,7 @@ Atomix/
 │   ├── coordinator.py    # Transaction coordinator and reaper
 │   ├── core.py           # Legacy core compatibility layer
 │   ├── exceptions.py     # Custom exceptions
-│   ├── locks.py          # Lock-free and read/write synchronization locks
+│   ├── locks.py          # Sequence-versioned and read/write synchronization locks
 │   ├── persistent.py     # Functional persistent data structures
 │   ├── primitives.py     # Agent, Queue, and thread-local variables
 │   ├── ref.py            # Transactional references (Ref, Atom)

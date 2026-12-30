@@ -2,15 +2,18 @@ use parking_lot::RwLock;
 use pyo3::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Sequence-versioned reference cell safe for Python 3.13t/3.14t Free-Threading.
+/// Sequence-versioned `parking_lot::RwLock<Py<PyAny>>` (`AtomicU64` + `RwLock`)
+/// safe for Python 3.13t/3.14t Free-Threading under `#![forbid(unsafe_code)]`.
 ///
-/// Safety guarantees:
+/// Architectural note (why this is NOT a torn-read lock-free C seqlock):
+/// - Reading a bare `PyObject*` without synchronization while a writer drops the
+///   last reference would cause a `Py_INCREF` use-after-free UB in free-threaded
+///   CPython. Guarding `Py<PyAny>` with `parking_lot::RwLock` eliminates UB while
+///   allowing concurrent multi-core reads (~10–15ns uncontended; trade-off: reader
+///   count updates share the lock cache line under extreme read-only contention).
 /// - `seq` provides hardware-fenced monotonic even/odd sequence numbers.
-/// - `parking_lot::RwLock<Py<PyAny>>` ensures `Py_INCREF` never races with `Py_DECREF`
-///   of a replaced object (zero use-after-free UB), while permitting fully concurrent
-///   multi-core reads with ~10-15ns overhead.
 /// - Displaced `Py<PyAny>` values and Python `__eq__` calls ALWAYS execute outside
-///   the lock to prevent re-entrant deadlocks.
+///   the lock to prevent re-entrant callback deadlocks.
 #[pyclass(frozen)]
 #[repr(align(64))]
 pub struct NativeSeqLock {

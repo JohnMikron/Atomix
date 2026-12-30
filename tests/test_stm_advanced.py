@@ -1,6 +1,7 @@
-import unittest
 import threading
 import time
+import unittest
+
 from atomix_stm import Ref, atomically, dosync
 
 

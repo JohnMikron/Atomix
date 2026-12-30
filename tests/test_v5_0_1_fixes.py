@@ -1,22 +1,23 @@
 """
-Targeted Regression & Concurrency Stress Tests for Atomix v5.0.2 Fixes (P0-P3).
+Targeted Regression & Concurrency Stress Tests for Atomix v5.1.0 Fixes (P0-P3).
 """
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 import atomix_stm
 from atomix_stm import (
+    HAS_NATIVE,
     AsyncSTMChannel,
     ConcurrentDict,
     FastPersistentHashMap,
     FastTransientHashMap,
-    HAS_NATIVE,
     PersistentHashMap,
     PersistentVector,
     Ref,
@@ -28,6 +29,7 @@ from atomix_stm import (
     TransactionCoordinator,
     async_atomically,
     atomically,
+    core,
     dosync,
     get_backend_info,
     get_history,
@@ -37,7 +39,6 @@ from atomix_stm import (
     run_concurrent,
     transaction,
 )
-from atomix_stm import core
 
 
 def setup_function() -> None:
@@ -520,7 +521,7 @@ def test_async_child_task_cannot_mutate_parent_transaction() -> None:
         task = asyncio.create_task(child())
         await task
 
-    with pytest.raises(STMException, match="child asyncio.Tasks"):
+    with pytest.raises(STMException, match=r"child asyncio\.Tasks"):
         asyncio.run(parent_tx())
 
     assert r.deref() == 0
@@ -546,7 +547,7 @@ def test_stm_var_isolates_concurrent_asyncio_tasks() -> None:
 def test_stm_agent_fifo_order_and_await_timeout() -> None:
     agent: STMAgent[list[int]] = STMAgent([])
     for i in range(25):
-        agent.send(lambda lst, x=i: lst + [x])
+        agent.send(lambda lst, x=i: [*lst, x])
     result = agent.await_value(timeout=5.0)
     assert result == list(range(25))
 
@@ -573,5 +574,5 @@ def test_backend_info_and_core_exports() -> None:
     assert info["runtime_gil_enabled"] is expected_runtime_gil
     assert core.FastPersistentHashMap is atomix_stm.FastPersistentHashMap
     assert core.FastTransientHashMap is atomix_stm.FastTransientHashMap
-    assert atomix_stm.__version__ == "5.0.2"
-    assert core.__version__ == "5.0.2"
+    assert atomix_stm.__version__ == "5.1.0"
+    assert core.__version__ == "5.1.0"

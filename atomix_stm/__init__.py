@@ -1,80 +1,85 @@
 from ._backend import (
-    HAS_NATIVE,
     BACKEND_NAME,
-    get_backend_info,
+    HAS_NATIVE,
+    NativeLRUCache,
     NativePersistentHashMap,
     NativeTransientHashMap,
+    assert_nogil_rust,
+    get_backend_info,
 )
-from .exceptions import (
-    STMException,
-    RetryException,
-    CommitException,
-    ConflictException,
-    TransactionAbortedException,
-    TimeoutException,
-    ValidationException,
-    HistoryExpiredException,
-    InvariantViolationException,
-    QueueClosedException,
-    SavepointRollbackException,
-)
-from .versioning import TransactionState, VersionStamp
-from .ref import Ref, RefIdentity, Atom
-from .transaction import Transaction, Savepoint, SavepointContext
 from .api import (
-    transaction,
-    dosync,
-    atomically,
+    Snapshot,
     alter,
-    write,
-    read,
-    transactional,
+    atom,
+    atomically,
+    channel,
     commute,
+    dosync,
+    dump_stm_stats,
     ensure,
-    retry,
+    get_history,
+    get_snapshot_at,
+    get_stm_stats,
     io,
     on_commit,
-    get_stm_stats,
-    dump_stm_stats,
-    reset_stm,
-    Snapshot,
-    get_snapshot_at,
-    get_history,
-    run_concurrent,
-    ref,
-    atom,
     promise,
-    channel,
+    read,
+    ref,
+    reset_stm,
+    retry,
+    run_concurrent,
     savepoint,
+    transaction,
+    transactional,
+    write,
 )
-from .locks import SeqLock, SpinLock, RWLock
-from .persistent import (
-    PersistentVector,
-    PersistentHashMap,
-    TransientVector,
-    TransientHashMap,
+from .async_stm import (
+    AsyncSTMChannel,
+    AsyncSTMPromise,
+    async_atomically,
+    async_dosync,
 )
-from .primitives import STMQueue, STMAgent, STMVar, STMPromise, STMChannel
+from .concurrent import (
+    REMOVE,
+    AtomicBool,
+    AtomicCounter,
+    AtomicInt,
+    AtomicIntHandle,
+    CacheInfo,
+    ConcurrentDict,
+    ThreadSafeLRUCache,
+    lru_cache,
+)
 from .coordinator import (
-    TransactionCoordinator,
     ContentionManager,
     HistoryManager,
     STMReaper,
+    TransactionCoordinator,
 )
-from .concurrent import (
-    AtomicInt,
-    AtomicCounter,
-    AtomicBool,
-    ConcurrentDict,
-    ThreadSafeLRUCache,
-    REMOVE,
+from .exceptions import (
+    CommitException,
+    ConflictException,
+    HistoryExpiredException,
+    InvariantViolationException,
+    QueueClosedException,
+    RetryException,
+    SavepointRollbackException,
+    STMException,
+    TimeoutException,
+    TransactionAbortedException,
+    ValidationException,
 )
-from .async_stm import (
-    async_dosync,
-    async_atomically,
-    AsyncSTMPromise,
-    AsyncSTMChannel,
+from .locks import RWLock, SeqLock, SpinLock
+from .persistent import (
+    PersistentHashMap,
+    PersistentVector,
+    TransientHashMap,
+    TransientVector,
 )
+from .primitives import STMAgent, STMChannel, STMPromise, STMQueue, STMVar
+from .ref import Atom, Ref, RefIdentity
+from .transaction import Savepoint, SavepointContext, Transaction
+from .versioning import TransactionState, VersionStamp
 
 # Optional accelerated HAMT aliases (use Rust NativePersistentHashMap when available)
 FastPersistentHashMap = (
@@ -88,7 +93,7 @@ FastTransientHashMap = (
     else TransientHashMap
 )
 
-__version__ = "5.0.2"
+__version__ = "5.1.0"
 __author__ = "John Mikron"
 __license__ = "MIT"
 
@@ -97,6 +102,8 @@ __all__ = [
     "HAS_NATIVE",
     "BACKEND_NAME",
     "get_backend_info",
+    "assert_nogil_rust",
+    "NativeLRUCache",
     # Core STM factories & primitives
     "ref",
     "atom",
@@ -159,12 +166,15 @@ __all__ = [
     "ContentionManager",
     "HistoryManager",
     "STMReaper",
-    # v5.0 Drop-in Free-Threading primitives
+    # v5.0 / v5.1 Drop-in Free-Threading primitives
     "AtomicInt",
+    "AtomicIntHandle",
     "AtomicCounter",
     "AtomicBool",
     "ConcurrentDict",
     "ThreadSafeLRUCache",
+    "CacheInfo",
+    "lru_cache",
     "REMOVE",
     # v5.0 asyncio bridge
     "async_dosync",

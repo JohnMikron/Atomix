@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.1.0] - 2026-12-30
+
+### Performance Highlights (`v5.0.2` → `v5.1.0`, 8 Threads, Python 3.14.5t `GIL=False`)
+- **`AtomicCounter.handle()`**: `2.25M` → **`15.38M ops/s`** (**6.82x** vs `v5.0.2`, **74.75x** vs `Lock + int`).
+- **`ThreadSafeLRUCache` / `@lru_cache`** (Safe-Rust SIEVE `RwLock`): `580k` → **`2.50M ops/s`** (**4.31x** vs `v5.0.2`, **9.74x** vs `functools.lru_cache`).
+- **`ConcurrentDict`** (unboxed `StoredVal` + `FastKey`): up to **`2.64M ops/s`** (**15.5x–18.9x** vs `Lock + dict`, **2.83x–4.24x** vs bare `3.14t dict`).
+
+### Added
+- **Safe-Rust `NativeLRUCache` (`rust/src/lru_cache.rs`, `#![forbid(unsafe_code)]`)**:
+  - 16-way sharded $O(1)$ arena/slot-based cache supporting **SIEVE** (default, NSDI '24 — updates `AtomicBool` visited flag under a **shared read lock**, eliminating write-lock contention on hot reads) and classic **LRU** (`policy="lru"`).
+  - Supports optional `ttl` and sliding `tti`, unboxed `StoredVal` primitives (`Int`, `Float`, `Bool`, `None`, `Str`), fast `str`/`i64` keys, pure read-only `__contains__()`, expired-before-live eviction, out-of-lock per-key singleflight coalescing (`py.detach(|| gate.wait())`), and batch APIs (`get_many`, `put_many`, `delete_many`).
+  - Wired transparently into `ThreadSafeLRUCache` plus a new drop-in `@lru_cache(maxsize=..., ttl=..., policy="sieve")` decorator with `CacheInfo` (`hits`, `misses`, `maxsize`, `currsize`, `evictions`, `expirations`).
+- **Unboxed `StoredVal` & `FastKey` + Batch APIs on `ConcurrentDict` (`rust/src/concurrent_dict.rs`)**:
+  - Unboxes `int` (`i64`), `float`, `bool`, `None`, and `str` values inside Rust to eliminate `Py_INCREF`/`Py_DECREF` cache-line contention on reads and overwrites, while preserving exact Python equality (`1 == True == 1.0`).
+  - Added zero-heap empty shards (plus lazy shard allocation in the pure-Python fallback), `get_or_insert_with()`, and batch operations (`get_many`, `put_many`, `delete_many`).
+- **Per-Thread Refcount-Free Counter Handles (`AtomicCounter.handle()` / `AtomicIntHandle`)**:
+  - Returns a per-thread PyO3 handle backed by `Arc<PaddedAtomicI64>` pointing to the same underlying hardware `AtomicI64`, eliminating single-`PyObject` refcount contention across 8–32+ free-threaded workers.
+- **Ergonomic & Typing Additions**:
+  - `atomix_stm/_native.pyi` complete type stubs for the Rust extension module.
+  - `assert_nogil_rust()` runtime helper to verify free-threaded Rust execution at startup.
+  - `STMAgent.await_value(timeout=..., raise_on_timeout=True)` opt-out flag for callers preferring non-raising timeout checks.
+  - `run_concurrent(..., return_exceptions=False)` option matching `asyncio.gather(return_exceptions=True)`.
+  - `async_dosync(..., offload="auto")` and `@async_atomically(offload="auto")` to automatically offload to worker threads when running on free-threaded Python.
+- **Benchmarks, Examples & Hardening Tests**:
+  - 3-way stdlib benchmark mode (`benchmarks/bench_nogil.py --vs-stdlib`: `Lock + stdlib` vs. bare `3.14t dict` vs. `Atomix v5.1.0`).
+  - Head-to-head competitor benchmark script (`benchmarks/bench_competitors.py`: `ft_utils`, `cereggii`, `moka-py`, `cachebox`).
+  - Concise FastAPI / Python `3.14t` worker example (`examples/fastapi_nogil_demo.py`).
+  - Re-entrancy, hot-key tail latency (p95/p99), PyO3 weakref/refcount soak, and stateful model-checking tests (`tests/test_soak_and_reentrancy.py`).
+  - Technical Q&A document (`ATOMIX_QA.md`) covering `NativeSeqLock`, `DEFAULT_MAX_RETRIES`, `StoredVal`, `thread_inherit_context=1`, and bare `3.14t dict` trade-offs.
+
+### Changed
+- **Enforced `#![forbid(unsafe_code)]`** across the entire Rust crate (`rust/src/lib.rs`) with `cargo clippy --all-targets -- -D warnings` enforced in CI.
+- **Exact $O(1)$ Throughput Ring Buffer (`atomix_stm/coordinator.py`)**: Replaced fixed-maxlen commit deques in `ContentionManager` with a 60-slot one-second ring buffer (`_CommitRing`) for accurate throughput metrics at 1M+ ops/s.
+- **Strict Static Analysis & Full CI SHA Pinning**: Enabled `mypy --strict` and expanded `ruff` lint rules (`B`, `SIM`, `I`, `UP`, `RUF`) in `pyproject.toml`; pinned all GitHub Actions in `.github/workflows/publish.yml` and `.github/workflows/test.yml` to immutable 40-character commit SHAs.
+- **Documentation Precision**: Clarified `NativeSeqLock` as a sequence-versioned `parking_lot::RwLock<Py<PyAny>>`, documented `DEFAULT_MAX_RETRIES = 100_000` rationale, and replaced `"lock-free"` wording on pure-Python paths with `"without user-level locks"`.
+
 ## [5.0.2] - 2026-12-27
 
 ### Added

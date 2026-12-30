@@ -1,4 +1,4 @@
-"""Compatibility shim for Atomix v5.0.2.
+"""Compatibility shim for Atomix v5.1.0.
 
 Exposes the primary STM types, functions, exception classes, utility managers,
 and v5.0 free-threading/asyncio primitives to preserve 100% backward compatibility.
@@ -7,82 +7,87 @@ concurrently via fine-grained TL2 ordered locking.
 """
 
 from ._backend import (
-    HAS_NATIVE,
     BACKEND_NAME,
-    get_backend_info,
+    HAS_NATIVE,
+    NativeLRUCache,
     NativePersistentHashMap,
     NativeTransientHashMap,
+    assert_nogil_rust,
+    get_backend_info,
+)
+from .api import (
+    Snapshot,
+    atomically,
+    channel,
+    commute,
+    dosync,
+    dump_stm_stats,
+    ensure,
+    get_history,
+    get_snapshot_at,
+    get_stm_stats,
+    io,
+    on_commit,
+    promise,
+    reset_stm,
+    retry,
+    run_concurrent,
+    savepoint,
+    transaction,
+)
+from .async_stm import (
+    AsyncSTMChannel,
+    AsyncSTMPromise,
+    async_atomically,
+    async_dosync,
+)
+from .concurrent import (
+    REMOVE,
+    AtomicBool,
+    AtomicCounter,
+    AtomicInt,
+    AtomicIntHandle,
+    CacheInfo,
+    ConcurrentDict,
+    ThreadSafeLRUCache,
+    lru_cache,
+)
+from .coordinator import (
+    ContentionManager,
+    HistoryManager,
+    STMReaper,
+    TransactionCoordinator,
+    _cleanup,
+    _safe_log_debug,
+    _safe_log_error,
+    _safe_log_info,
+    _safe_log_warning,
+    logger,
 )
 from .exceptions import (
-    STMException,
-    RetryException,
     CommitException,
     ConflictException,
-    TransactionAbortedException,
-    TimeoutException,
-    ValidationException,
     HistoryExpiredException,
     InvariantViolationException,
     QueueClosedException,
+    RetryException,
     SavepointRollbackException,
+    STMException,
+    TimeoutException,
+    TransactionAbortedException,
+    ValidationException,
 )
-from .versioning import TransactionState, VersionStamp
-from .locks import SpinLock, SeqLock, RWLock
-from .coordinator import (
-    TransactionCoordinator,
-    STMReaper,
-    ContentionManager,
-    HistoryManager,
-    _cleanup,
-    _safe_log_info,
-    _safe_log_debug,
-    _safe_log_warning,
-    _safe_log_error,
-    logger,
-)
-from .transaction import Transaction, Savepoint, SavepointContext
-from .ref import Ref, RefIdentity, Atom
+from .locks import RWLock, SeqLock, SpinLock
 from .persistent import (
-    PersistentVector,
     PersistentHashMap,
-    TransientVector,
+    PersistentVector,
     TransientHashMap,
+    TransientVector,
 )
-from .primitives import STMQueue, STMAgent, STMVar, STMPromise, STMChannel
-from .concurrent import (
-    AtomicInt,
-    AtomicCounter,
-    AtomicBool,
-    ConcurrentDict,
-    ThreadSafeLRUCache,
-    REMOVE,
-)
-from .async_stm import (
-    async_dosync,
-    async_atomically,
-    AsyncSTMPromise,
-    AsyncSTMChannel,
-)
-from .api import (
-    transaction,
-    dosync,
-    atomically,
-    commute,
-    ensure,
-    retry,
-    io,
-    on_commit,
-    get_stm_stats,
-    dump_stm_stats,
-    reset_stm,
-    Snapshot,
-    get_snapshot_at,
-    get_history,
-    run_concurrent,
-    promise,
-    channel,
-    savepoint,
-)
+from .primitives import STMAgent, STMChannel, STMPromise, STMQueue, STMVar
+from .ref import Atom, Ref, RefIdentity
+from .transaction import Savepoint, SavepointContext, Transaction
+from .versioning import TransactionState, VersionStamp
 
 FastPersistentHashMap = (
     NativePersistentHashMap
@@ -95,12 +100,14 @@ FastTransientHashMap = (
     else TransientHashMap
 )
 
-__version__ = "5.0.2"
+__version__ = "5.1.0"
 
 __all__ = [
     "HAS_NATIVE",
     "BACKEND_NAME",
     "get_backend_info",
+    "assert_nogil_rust",
+    "NativeLRUCache",
     # Core types
     "Ref",
     "Atom",
@@ -126,10 +133,13 @@ __all__ = [
     "STMChannel",
     # Drop-in No-GIL Primitives
     "AtomicInt",
+    "AtomicIntHandle",
     "AtomicCounter",
     "AtomicBool",
     "ConcurrentDict",
     "ThreadSafeLRUCache",
+    "CacheInfo",
+    "lru_cache",
     "REMOVE",
     # asyncio Bridge
     "async_dosync",

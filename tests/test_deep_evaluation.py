@@ -5,22 +5,22 @@ Atomix v4.0.0 — Deep Evaluation Test Suite
 Comprehensive tests covering all 5 bug fixes and new improvements.
 """
 
-import unittest
 import threading
 import time
+import unittest
 
 from atomix_stm import (
-    Ref,
     Atom,
+    PersistentHashMap,
+    Ref,
     STMAgent,
     STMQueue,
     STMVar,
-    dosync,
-    atomically,
-    transactional,
-    transaction,
-    PersistentHashMap,
     TimeoutException,
+    atomically,
+    dosync,
+    transaction,
+    transactional,
 )
 
 
@@ -42,7 +42,7 @@ class TestBug1_STMAgentSend(unittest.TestCase):
     def test_agent_send_multiple(self):
         """Multiple sends should all be applied."""
         agent = STMAgent(0, name="multi_agent")
-        for i in range(10):
+        for _ in range(10):
             agent.send(lambda x: x + 1)
         result = agent.await_value(timeout=10.0)
         self.assertEqual(result, 10)
@@ -358,7 +358,7 @@ class TestVersionCheck(unittest.TestCase):
         """Test version string."""
         import atomix_stm
 
-        self.assertEqual(atomix_stm.__version__, "5.0.2")
+        self.assertEqual(atomix_stm.__version__, "5.1.0")
 
 
 class TestBug2_VersionStampOrdering(unittest.TestCase):
@@ -423,10 +423,9 @@ class TestBug3_HistoryExpiredException(unittest.TestCase):
 
         write_many()
 
-        with self.assertRaises(HistoryExpiredException):
-            with transaction() as tx:
-                tx.snapshot_version.logical_time -= 1000
-                r.deref()
+        with self.assertRaises(HistoryExpiredException), transaction() as tx:
+            tx.snapshot_version.logical_time -= 1000
+            r.deref()
 
 
 class TestBug5_DosyncSnapshotDrift(unittest.TestCase):

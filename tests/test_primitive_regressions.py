@@ -4,7 +4,8 @@ Atomix — Regression Test Suite for Advanced Concurrency and Primitive Edge Cas
 """
 
 import unittest
-from atomix_stm import PersistentVector, STMQueue, Atom, reset_stm
+
+from atomix_stm import Atom, PersistentVector, STMQueue, reset_stm
 
 
 class TestAdvancedEdgeCases(unittest.TestCase):

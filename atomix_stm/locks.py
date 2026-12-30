@@ -1,7 +1,9 @@
 import threading
 import time
-from typing import Any, Generic, Optional, TypeVar
-from ._backend import HAS_NATIVE, NativeSeqLock as _NativeSeqLock
+from typing import Any, Generic, Optional, TypeVar, cast
+
+from ._backend import HAS_NATIVE
+from ._backend import NativeSeqLock as _NativeSeqLock
 from .exceptions import TimeoutException
 
 T = TypeVar("T")
@@ -10,7 +12,7 @@ T = TypeVar("T")
 class SpinLock:
     """Lightweight reentrant spin lock wrapper around threading.RLock."""
 
-    __slots__ = ("_lock", "_owner", "_spin_count", "_recursion_count")
+    __slots__ = ("_lock", "_owner", "_recursion_count", "_spin_count")
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -119,7 +121,7 @@ class SeqLock(Generic[T]):
     `threading.Lock` and readers perform optimistic double-checked sequence reads.
     """
 
-    __slots__ = ("_sequence", "_value", "_write_lock_obj", "_native")
+    __slots__ = ("_native", "_sequence", "_value", "_write_lock_obj")
 
     def __init__(self, initial_value: T) -> None:
         self._native: Any = (
@@ -141,7 +143,7 @@ class SeqLock(Generic[T]):
 
     def read(self) -> T:
         if self._native is not None:
-            return self._native.read()
+            return cast(T, self._native.read())
         spins: int = 0
         max_spins: int = 100000
         while True:
@@ -171,7 +173,8 @@ class SeqLock(Generic[T]):
     def read_with_seq(self) -> tuple[int, T]:
         """Return a consistent (sequence, value) snapshot pair."""
         if self._native is not None:
-            return self._native.read_with_seq()
+            seq, val = self._native.read_with_seq()
+            return int(seq), cast(T, val)
         spins: int = 0
         max_spins: int = 100000
         while True:
@@ -215,7 +218,7 @@ class SeqLock(Generic[T]):
 
     def read_value(self) -> T:
         if self._native is not None:
-            return self._native.read()
+            return cast(T, self._native.read())
         return self._value
 
     def cas(self, expected_seq: int, expected_value: T, new_value: T) -> bool:

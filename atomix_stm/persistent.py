@@ -2,15 +2,10 @@ import json
 from typing import (
     Any,
     Callable,
-    Dict,
     Generic,
     Iterable,
     Iterator,
-    List,
     Optional,
-    Set,
-    Tuple,
-    Type,
     TypeVar,
     cast,
 )
@@ -32,11 +27,11 @@ def _tail_offset(count: int) -> int:
 
 
 def _new_path(
-    level: int, node: List[Any], owned: Optional[Set[int]] = None
-) -> List[Any]:
+    level: int, node: list[Any], owned: Optional[set[int]] = None
+) -> list[Any]:
     if level == 0:
         return node
-    ret: List[Any] = [_new_path(level - _VEC_BITS, node, owned)]
+    ret: list[Any] = [_new_path(level - _VEC_BITS, node, owned)]
     if owned is not None:
         owned.add(id(ret))
     return ret
@@ -45,10 +40,10 @@ def _new_path(
 def _push_tail(
     count: int,
     level: int,
-    parent: List[Any],
-    tail_node: List[Any],
-    owned: Optional[Set[int]] = None,
-) -> List[Any]:
+    parent: list[Any],
+    tail_node: list[Any],
+    owned: Optional[set[int]] = None,
+) -> list[Any]:
     subidx = ((count - 1) >> level) & _VEC_MASK
     if owned is not None and id(parent) in owned:
         ret = parent
@@ -78,9 +73,9 @@ def _push_tail(
 def _pop_tail(
     count: int,
     level: int,
-    node: List[Any],
-    owned: Optional[Set[int]] = None,
-) -> Optional[List[Any]]:
+    node: list[Any],
+    owned: Optional[set[int]] = None,
+) -> Optional[list[Any]]:
     subidx = ((count - 2) >> level) & _VEC_MASK
     if level > _VEC_BITS:
         new_child = _pop_tail(count, level - _VEC_BITS, node[subidx], owned)
@@ -114,11 +109,11 @@ def _pop_tail(
 
 def _do_assoc(
     level: int,
-    node: List[Any],
+    node: list[Any],
     index: int,
     value: Any,
-    owned: Optional[Set[int]] = None,
-) -> List[Any]:
+    owned: Optional[set[int]] = None,
+) -> list[Any]:
     if owned is not None and id(node) in owned:
         ret = node
     else:
@@ -134,8 +129,8 @@ def _do_assoc(
 
 
 def _array_for(
-    count: int, shift: int, root: List[Any], tail: List[T], index: int
-) -> List[T]:
+    count: int, shift: int, root: list[Any], tail: list[T], index: int
+) -> list[T]:
     if index >= _tail_offset(count):
         return tail
     node: Any = root
@@ -143,10 +138,10 @@ def _array_for(
     while level > 0:
         node = node[(index >> level) & _VEC_MASK]
         level -= _VEC_BITS
-    return cast(List[T], node)
+    return cast(list[T], node)
 
 
-def _iter_trie(node: List[Any], level: int) -> Iterator[Any]:
+def _iter_trie(node: list[Any], level: int) -> Iterator[Any]:
     if level == 0:
         yield from node
     else:
@@ -165,12 +160,12 @@ class TransientVector(Generic[T]):
 
     __slots__ = (
         "_count",
-        "_shift",
-        "_root",
-        "_tail",
-        "_owned",
-        "_json_encoder",
         "_editable",
+        "_json_encoder",
+        "_owned",
+        "_root",
+        "_shift",
+        "_tail",
     )
 
     def __init__(
@@ -179,19 +174,19 @@ class TransientVector(Generic[T]):
         shift: int = _VEC_BITS,
         json_encoder: Optional[Callable[[T], Any]] = None,
         *,
-        _from_persistent: Optional[Tuple[int, int, List[Any], List[T]]] = None,
+        _from_persistent: Optional[tuple[int, int, list[Any], list[T]]] = None,
     ) -> None:
         self._json_encoder = json_encoder or (lambda x: x)
         self._editable = True
-        self._owned: Set[int] = set()
+        self._owned: set[int] = set()
 
         if _from_persistent is not None:
             count, p_shift, root, tail = _from_persistent
             self._count = count
             self._shift = p_shift
-            self._root: List[Any] = root
+            self._root: list[Any] = root
             # Shallow copy of <=32-element tail is O(1)
-            self._tail: List[T] = list(tail)
+            self._tail: list[T] = list(tail)
             self._owned.add(id(self._tail))
         else:
             self._count = 0
@@ -231,7 +226,7 @@ class TransientVector(Generic[T]):
         # Tail is full (32 elements): push tail into trie
         tail_node = self._tail
         if (self._count >> _VEC_BITS) > (1 << self._shift):
-            new_root: List[Any] = [
+            new_root: list[Any] = [
                 self._root,
                 _new_path(self._shift, tail_node, self._owned),
             ]
@@ -319,7 +314,7 @@ class PersistentVector(Generic[T]):
     structural sharing, and O(1) conversion to/from TransientVector.
     """
 
-    __slots__ = ("_count", "_shift", "_root", "_tail", "_json_encoder", "_hash")
+    __slots__ = ("_count", "_hash", "_json_encoder", "_root", "_shift", "_tail")
 
     @classmethod
     def empty(cls) -> "PersistentVector[T]":
@@ -332,7 +327,7 @@ class PersistentVector(Generic[T]):
         json_encoder: Optional[Callable[[T], Any]] = None,
         _hash: Optional[int] = None,
         *,
-        _internal: Optional[Tuple[int, int, List[Any], List[T]]] = None,
+        _internal: Optional[tuple[int, int, list[Any], list[T]]] = None,
     ) -> None:
         self._json_encoder = json_encoder or (lambda x: x)
         self._hash = _hash
@@ -379,7 +374,7 @@ class PersistentVector(Generic[T]):
 
     def conj(self, value: T) -> "PersistentVector[T]":
         if len(self._tail) < _VEC_WIDTH:
-            new_tail = self._tail + [value]
+            new_tail = [*self._tail, value]
             return PersistentVector(
                 _internal=(self._count + 1, self._shift, self._root, new_tail),
                 json_encoder=self._json_encoder,
@@ -387,7 +382,7 @@ class PersistentVector(Generic[T]):
 
         tail_node = self._tail
         if (self._count >> _VEC_BITS) > (1 << self._shift):
-            new_root: List[Any] = [self._root, _new_path(self._shift, tail_node)]
+            new_root: list[Any] = [self._root, _new_path(self._shift, tail_node)]
             new_shift = self._shift + _VEC_BITS
         else:
             new_root = _push_tail(self._count, self._shift, self._root, tail_node)
@@ -469,7 +464,7 @@ class PersistentVector(Generic[T]):
             result = fn(result, x)
         return result
 
-    def to_list(self) -> List[T]:
+    def to_list(self) -> list[T]:
         return list(self)
 
     def to_json(self) -> str:
@@ -477,7 +472,7 @@ class PersistentVector(Generic[T]):
 
     @classmethod
     def from_json(
-        cls: Type["PersistentVector[T]"],
+        cls: type["PersistentVector[T]"],
         json_str: str,
         decoder: Optional[Callable[[Any], T]] = None,
     ) -> "PersistentVector[T]":
@@ -502,11 +497,11 @@ class PersistentVector(Generic[T]):
         if isinstance(other, PersistentVector):
             if self._count != other._count:
                 return False
-            return all(a == b for a, b in zip(self, other))
+            return all(a == b for a, b in zip(self, other, strict=True))
         if isinstance(other, (list, tuple)):
             if self._count != len(other):
                 return False
-            return all(a == b for a, b in zip(self, other))
+            return all(a == b for a, b in zip(self, other, strict=True))
         return False
 
     def __hash__(self) -> int:
@@ -534,7 +529,7 @@ class TransientHashMap(Generic[K, V]):
     ownership tracking (no full dict export or trie rebuild).
     """
 
-    __slots__ = ("_root", "_size", "_owned", "_json_encoder", "_editable")
+    __slots__ = ("_editable", "_json_encoder", "_owned", "_root", "_size")
 
     BITS = 5
     MASK = (1 << BITS) - 1
@@ -542,18 +537,18 @@ class TransientHashMap(Generic[K, V]):
 
     def __init__(
         self,
-        initial_dict: Optional[Dict[K, V]] = None,
+        initial_dict: Optional[dict[K, V]] = None,
         json_encoder: Optional[Callable[[V], Any]] = None,
         *,
-        _from_persistent: Optional[Tuple[Dict[int, Any], int]] = None,
+        _from_persistent: Optional[tuple[dict[int, Any], int]] = None,
     ) -> None:
         self._json_encoder = json_encoder or (lambda x: x)
         self._editable = True
-        self._owned: Set[int] = set()
+        self._owned: set[int] = set()
 
         if _from_persistent is not None:
             root, size = _from_persistent
-            self._root: Dict[int, Any] = root
+            self._root: dict[int, Any] = root
             self._size = size
         else:
             self._root = {}
@@ -600,7 +595,7 @@ class TransientHashMap(Generic[K, V]):
                 return default
         return default
 
-    def _ensure_node_owned(self, node: Dict[int, Any]) -> Dict[int, Any]:
+    def _ensure_node_owned(self, node: dict[int, Any]) -> dict[int, Any]:
         if id(node) in self._owned:
             return node
         copied = dict(node)
@@ -608,14 +603,14 @@ class TransientHashMap(Generic[K, V]):
         return copied
 
     def _assoc_mut(
-        self, node: Dict[int, Any], h: int, key: K, value: V, shift: int = 0
-    ) -> Tuple[Dict[int, Any], bool]:
+        self, node: dict[int, Any], h: int, key: K, value: V, shift: int = 0
+    ) -> tuple[dict[int, Any], bool]:
         idx = (h >> shift) & self.MASK
         target = self._ensure_node_owned(node)
         added = False
 
         if idx not in target:
-            bucket: List[List[Any]] = [[key, value]]
+            bucket: list[list[Any]] = [[key, value]]
             self._owned.add(id(bucket))
             target[idx] = bucket
             added = True
@@ -646,7 +641,7 @@ class TransientHashMap(Generic[K, V]):
                         bucket.append([key, value])
                         added = True
                     else:
-                        sub_node: Dict[int, Any] = {}
+                        sub_node: dict[int, Any] = {}
                         self._owned.add(id(sub_node))
                         for k, v in bucket:
                             sub_node, _ = self._assoc_mut(
@@ -659,8 +654,8 @@ class TransientHashMap(Generic[K, V]):
         return target, added
 
     def _dissoc_mut(
-        self, node: Dict[int, Any], h: int, key: K, shift: int = 0
-    ) -> Tuple[Dict[int, Any], bool]:
+        self, node: dict[int, Any], h: int, key: K, shift: int = 0
+    ) -> tuple[dict[int, Any], bool]:
         idx = (h >> shift) & self.MASK
         if idx not in node:
             return node, False
@@ -719,7 +714,7 @@ class TransientHashMap(Generic[K, V]):
 class PersistentHashMap(Generic[K, V]):
     """Immutable hashmap with structural sharing using HAMT (Hash Array Mapped Trie)."""
 
-    __slots__ = ("_root", "_size", "_hash", "_json_encoder")
+    __slots__ = ("_hash", "_json_encoder", "_root", "_size")
 
     BITS = 5
     MASK = (1 << BITS) - 1
@@ -727,7 +722,7 @@ class PersistentHashMap(Generic[K, V]):
 
     def __init__(
         self,
-        root: Optional[Dict[int, Any]] = None,
+        root: Optional[dict[int, Any]] = None,
         size: int = 0,
         _hash: Optional[int] = None,
         json_encoder: Optional[Callable[[V], Any]] = None,
@@ -762,7 +757,7 @@ class PersistentHashMap(Generic[K, V]):
         return self._get(self._root, h, key, default, 0)
 
     def _get(
-        self, node: Dict[int, Any], h: int, key: K, default: Any, shift: int = 0
+        self, node: dict[int, Any], h: int, key: K, default: Any, shift: int = 0
     ) -> Any:
         if not node:
             return default
@@ -789,10 +784,10 @@ class PersistentHashMap(Generic[K, V]):
         )
 
     def _assoc(
-        self, node: Dict[int, Any], h: int, key: K, value: V, shift: int = 0
-    ) -> Tuple[Dict[int, Any], bool]:
+        self, node: dict[int, Any], h: int, key: K, value: V, shift: int = 0
+    ) -> tuple[dict[int, Any], bool]:
         idx = (h >> shift) & self.MASK
-        new_node: Dict[int, Any] = dict(node)
+        new_node: dict[int, Any] = dict(node)
         added = False
 
         if idx not in node:
@@ -823,7 +818,7 @@ class PersistentHashMap(Generic[K, V]):
                         new_node[idx] = new_list
                         added = True
                     else:
-                        sub_node: Dict[int, Any] = {}
+                        sub_node: dict[int, Any] = {}
                         for k, v in entry:
                             sub_node, _ = self._assoc(
                                 sub_node, hash(k), k, v, shift + self.BITS
@@ -846,13 +841,13 @@ class PersistentHashMap(Generic[K, V]):
         )
 
     def _dissoc(
-        self, node: Dict[int, Any], h: int, key: K, shift: int = 0
-    ) -> Tuple[Dict[int, Any], bool]:
+        self, node: dict[int, Any], h: int, key: K, shift: int = 0
+    ) -> tuple[dict[int, Any], bool]:
         idx = (h >> shift) & self.MASK
         if idx not in node:
             return node, False
         entry = node[idx]
-        new_node: Dict[int, Any] = dict(node)
+        new_node: dict[int, Any] = dict(node)
         removed = False
 
         if isinstance(entry, dict):
@@ -878,7 +873,7 @@ class PersistentHashMap(Generic[K, V]):
     def keys(self) -> Iterator[K]:
         yield from self._iter_keys(self._root)
 
-    def _iter_keys(self, node: Dict[int, Any]) -> Iterator[K]:
+    def _iter_keys(self, node: dict[int, Any]) -> Iterator[K]:
         for entry in node.values():
             if isinstance(entry, dict):
                 yield from self._iter_keys(entry)
@@ -889,7 +884,7 @@ class PersistentHashMap(Generic[K, V]):
     def values(self) -> Iterator[V]:
         yield from self._iter_values(self._root)
 
-    def _iter_values(self, node: Dict[int, Any]) -> Iterator[V]:
+    def _iter_values(self, node: dict[int, Any]) -> Iterator[V]:
         for entry in node.values():
             if isinstance(entry, dict):
                 yield from self._iter_values(entry)
@@ -897,18 +892,17 @@ class PersistentHashMap(Generic[K, V]):
                 for _, v in entry:
                     yield v
 
-    def items(self) -> Iterator[Tuple[K, V]]:
+    def items(self) -> Iterator[tuple[K, V]]:
         yield from self._iter_items(self._root)
 
-    def _iter_items(self, node: Dict[int, Any]) -> Iterator[Tuple[K, V]]:
+    def _iter_items(self, node: dict[int, Any]) -> Iterator[tuple[K, V]]:
         for entry in node.values():
             if isinstance(entry, dict):
                 yield from self._iter_items(entry)
             elif isinstance(entry, list):
-                for k, v in entry:
-                    yield k, v
+                yield from entry
 
-    def to_dict(self) -> Dict[K, V]:
+    def to_dict(self) -> dict[K, V]:
         return dict(self.items())
 
     def to_json(self) -> str:
@@ -917,7 +911,7 @@ class PersistentHashMap(Generic[K, V]):
 
     @classmethod
     def from_json(
-        cls: Type["PersistentHashMap[K, V]"],
+        cls: type["PersistentHashMap[K, V]"],
         json_str: str,
         key_decoder: Optional[Callable[[Any], K]] = None,
         value_decoder: Optional[Callable[[Any], V]] = None,
@@ -931,7 +925,7 @@ class PersistentHashMap(Generic[K, V]):
         return tm.persistent()
 
     @classmethod
-    def from_dict(cls, d: Dict[K, V]) -> "PersistentHashMap[K, V]":
+    def from_dict(cls, d: dict[K, V]) -> "PersistentHashMap[K, V]":
         return TransientHashMap(d).persistent()
 
     def __iter__(self) -> Iterator[K]:

@@ -1,7 +1,8 @@
-import unittest
 import threading
 import time
-from atomix_stm import Ref, Atom, dosync, atomically, PersistentVector, STMQueue
+import unittest
+
+from atomix_stm import Atom, PersistentVector, Ref, STMQueue, atomically, dosync
 
 
 class TestAtomixSTM(unittest.TestCase):
@@ -12,7 +13,7 @@ class TestAtomixSTM(unittest.TestCase):
 
     def test_public_api_imports(self):
         """Verify that 'ref' and 'atom' factory functions can be imported from top level."""
-        from atomix_stm import ref, atom
+        from atomix_stm import atom, ref
 
         # Test ref factory function
         r = ref(10)

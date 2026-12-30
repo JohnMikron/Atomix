@@ -1,4 +1,4 @@
-# Atomix v5.0.2 Tutorial
+# Atomix v5.1.0 Tutorial
 
 Welcome to **Atomix** — a Free-Threading Concurrency Toolkit and Deadlock-Free Software Transactional Memory (STM) library for Python 3.13+ / 3.14+ (`gil_used = false`).
 

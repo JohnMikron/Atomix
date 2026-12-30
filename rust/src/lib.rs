@@ -1,13 +1,17 @@
+#![forbid(unsafe_code)]
+
 mod atomics;
 mod clock;
 mod concurrent_dict;
 mod hamt;
+mod lru_cache;
 mod seqlock;
 
-use atomics::{NativeAtomicBool, NativeAtomicInt};
+use atomics::{NativeAtomicBool, NativeAtomicInt, NativeAtomicIntHandle};
 use clock::{NativeClock, NativeTxIdGenerator};
 use concurrent_dict::NativeConcurrentDict;
 use hamt::{NativePersistentHashMap, NativeTransientHashMap};
+use lru_cache::NativeLRUCache;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use seqlock::NativeSeqLock;
@@ -32,18 +36,20 @@ fn backend_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     Ok(info.unbind())
 }
 
-/// Optional native Rust accelerator for Atomix STM (`atomix_stm._native`).
+/// Optional native Rust accelerator for Atomix (`atomix_stm._native`).
 ///
-/// Declared with `gil_used = false` (PEP 703 / PEP 779) so Python 3.13t / 3.14t
-/// does NOT re-enable the GIL upon import.
+/// Compiled with `#![forbid(unsafe_code)]` and `#[pymodule(gil_used = false)]`
+/// (PEP 703 / PEP 779) so Python 3.13t / 3.14t does NOT re-enable the GIL upon import.
 #[pymodule(gil_used = false)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeClock>()?;
     m.add_class::<NativeTxIdGenerator>()?;
     m.add_class::<NativeAtomicInt>()?;
+    m.add_class::<NativeAtomicIntHandle>()?;
     m.add_class::<NativeAtomicBool>()?;
     m.add_class::<NativeSeqLock>()?;
     m.add_class::<NativeConcurrentDict>()?;
+    m.add_class::<NativeLRUCache>()?;
     m.add_class::<NativePersistentHashMap>()?;
     m.add_class::<NativeTransientHashMap>()?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;

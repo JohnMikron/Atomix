@@ -230,7 +230,7 @@ impl HamtNode {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
     fn merge_two_leaves(
         py: Python<'_>,
         h1: u64,

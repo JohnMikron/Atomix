@@ -3,16 +3,16 @@ Atomix — Regression Test Suite for API and Data Structures
 ==========================================================
 """
 
-import unittest
 import inspect
-import threading
 import os
+import threading
+import unittest
 
 from atomix_stm import (
-    Ref,
     Atom,
     PersistentHashMap,
     QueueClosedException,
+    Ref,
 )
 from atomix_stm.core import (
     SeqLock,
@@ -216,9 +216,9 @@ class TestInitExports(unittest.TestCase):
     def test_new_exports_available(self):
         """Critical new exports should be importable from atomix_stm."""
         from atomix_stm import (
-            io,
-            ensure,
             commute,
+            ensure,
+            io,
         )
 
         # Just verify they're callable or classes
@@ -228,29 +228,29 @@ class TestInitExports(unittest.TestCase):
 
 
 class TestVersionAPI(unittest.TestCase):
-    """Version should be 5.0.2 everywhere."""
+    """Version should be 5.1.0 everywhere."""
 
     def test_core_version(self):
-        self.assertEqual(__version__, "5.0.2")
+        self.assertEqual(__version__, "5.1.0")
 
     def test_init_version(self):
         import atomix_stm
 
-        self.assertEqual(atomix_stm.__version__, "5.0.2")
+        self.assertEqual(atomix_stm.__version__, "5.1.0")
 
     def test_docstring_version(self):
         import atomix_stm.core as core_module
 
-        self.assertIn("5.0.2", core_module.__doc__)
+        self.assertIn("5.1.0", core_module.__doc__)
 
     def test_pyproject_version(self):
         pyproject_path = os.path.join(
             os.path.dirname(os.path.dirname(__file__)), "pyproject.toml"
         )
         if os.path.exists(pyproject_path):
-            with open(pyproject_path, "r") as f:
+            with open(pyproject_path) as f:
                 content = f.read()
-            self.assertIn('version = "5.0.2"', content)
+            self.assertIn('version = "5.1.0"', content)
 
 
 if __name__ == "__main__":

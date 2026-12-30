@@ -7,23 +7,21 @@ blocking the asyncio event loop.
 """
 
 import asyncio
-from collections import deque
-from concurrent.futures import Executor
 import functools
 import inspect
 import threading
 import time
+from collections import deque
+from concurrent.futures import Executor
 from typing import (
     Any,
     AsyncIterator,
     Callable,
-    Deque,
-    Dict,
     Generic,
-    List,
+    Literal,
     Optional,
-    Tuple,
     TypeVar,
+    Union,
     cast,
 )
 
@@ -74,7 +72,7 @@ async def async_dosync(
     *args: Any,
     timeout: float = 10.0,
     max_retries: int = 500,
-    offload: bool = False,
+    offload: Union[bool, Literal["auto"]] = False,
     executor: Optional[Executor] = None,
     **kwargs: Any,
 ) -> Any:
@@ -86,6 +84,9 @@ async def async_dosync(
     - When `offload=True` (or `executor` is provided) with a synchronous `fn`,
       each transaction attempt runs on the worker thread pool via
       `loop.run_in_executor` for parallel CPU execution under Python 3.13t/3.14t.
+    - When `offload="auto"` with a synchronous `fn`, the first uncontended attempt
+      runs inline (avoiding thread-pool scheduling overhead for tiny transactions)
+      and automatically offloads to the worker pool if a retry/conflict occurs.
     """
     coordinator = TransactionCoordinator()
     is_coro_fn = inspect.iscoroutinefunction(fn)
@@ -98,7 +99,9 @@ async def async_dosync(
             return await fn(*args, **kwargs)
         return fn(*args, **kwargs)
 
-    if (offload or executor is not None) and not is_coro_fn:
+    if (
+        offload is True or (executor is not None and offload != "auto")
+    ) and not is_coro_fn:
         return await _async_dosync_offloaded(
             coordinator, fn, args, kwargs, timeout, max_retries, executor
         )
@@ -136,6 +139,16 @@ async def async_dosync(
                 coordinator.unregister_transaction(tx.id)
                 _set_current_transaction(old_tx)
                 await asyncio.sleep(backoff)
+                if offload == "auto" and not is_coro_fn:
+                    return await _async_dosync_offloaded(
+                        coordinator,
+                        fn,
+                        args,
+                        kwargs,
+                        max(timeout - tx.elapsed_time, 0.001),
+                        max_retries - retry_count,
+                        executor,
+                    )
                 tx._reset_for_retry()
                 _set_current_transaction(tx)
                 coordinator.register_transaction(tx)
@@ -147,8 +160,8 @@ async def async_dosync(
 async def _async_dosync_offloaded(
     coordinator: TransactionCoordinator,
     fn: Callable[..., R],
-    args: Tuple[Any, ...],
-    kwargs: Dict[str, Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
     timeout: float,
     max_retries: int,
     executor: Optional[Executor],
@@ -160,7 +173,7 @@ async def _async_dosync_offloaded(
 
     def _single_attempt(
         remaining_timeout: float,
-    ) -> Tuple[bool, Any, Optional[BaseException], set[int]]:
+    ) -> tuple[bool, Any, Optional[BaseException], set[int]]:
         tx = Transaction(coordinator, timeout=remaining_timeout, max_retries=1)
         prev = _get_current_transaction()
         coordinator.register_transaction(tx)
@@ -205,7 +218,7 @@ def async_atomically(
     *,
     timeout: float = 10.0,
     max_retries: int = 500,
-    offload: bool = False,
+    offload: Union[bool, Literal["auto"]] = False,
     executor: Optional[Executor] = None,
 ) -> Any:
     """
@@ -245,16 +258,16 @@ class AsyncSTMPromise(Generic[T]):
     threads, and asyncio tasks via `loop.call_soon_threadsafe`.
     """
 
-    __slots__ = ("_state", "_lock", "_cond", "_async_waiters", "_name")
+    __slots__ = ("_async_waiters", "_cond", "_lock", "_name", "_state")
 
     def __init__(self, name: Optional[str] = None) -> None:
-        self._state: Ref[Tuple[bool, Optional[T]]] = Ref(
+        self._state: Ref[tuple[bool, Optional[T]]] = Ref(
             (False, None), name=name or "async_promise_state"
         )
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._async_waiters: List[
-            Tuple[asyncio.AbstractEventLoop, asyncio.Future[T]]
+        self._async_waiters: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Future[T]]
         ] = []
         self._name = name
 
@@ -316,7 +329,7 @@ class AsyncSTMPromise(Generic[T]):
             if timeout is not None:
                 return await asyncio.wait_for(fut, timeout=timeout)
             return await fut
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise TimeoutException(
                 f"AsyncSTMPromise {self._name or ''} deref timed out after {timeout}s"
             ) from exc
@@ -367,14 +380,14 @@ class AsyncSTMChannel(Generic[T]):
     """
 
     __slots__ = (
-        "_maxsize",
-        "_items",
         "_closed",
-        "_lock",
         "_cond",
         "_get_waiters",
-        "_put_waiters",
+        "_items",
+        "_lock",
+        "_maxsize",
         "_name",
+        "_put_waiters",
     )
 
     def __init__(self, maxsize: int = 0, name: Optional[str] = None) -> None:
@@ -385,17 +398,17 @@ class AsyncSTMChannel(Generic[T]):
         self._closed = Atom(False)
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._get_waiters: Deque[
-            Tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
+        self._get_waiters: deque[
+            tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
         ] = deque()
-        self._put_waiters: Deque[
-            Tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
+        self._put_waiters: deque[
+            tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
         ] = deque()
         self._name = name
 
     def _wake_getters(self, wake_all: bool = False) -> None:
         while True:
-            to_wake: List[Tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+            to_wake: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
             with self._cond:
                 self._cond.notify_all()
                 if wake_all:
@@ -425,7 +438,7 @@ class AsyncSTMChannel(Generic[T]):
 
     def _wake_putters(self, wake_all: bool = False) -> None:
         while True:
-            to_wake: List[Tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+            to_wake: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
             with self._cond:
                 self._cond.notify_all()
                 if wake_all:
@@ -495,7 +508,7 @@ class AsyncSTMChannel(Generic[T]):
                 else:
                     await fut
                 woke_normally = True
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return False
             finally:
                 if not woke_normally:
@@ -557,7 +570,7 @@ class AsyncSTMChannel(Generic[T]):
                 else:
                     await fut
                 woke_normally = True
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 raise TimeoutException(
                     f"AsyncSTMChannel.receive() timed out after {timeout}s"
                 ) from exc

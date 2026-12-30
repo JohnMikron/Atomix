@@ -1,37 +1,37 @@
 """
 Drop-In No-GIL Concurrency Primitives for Python 3.13+ / 3.14+.
 
-Automatically accelerated by the optional Rust native backend (`atomix_stm._native`)
-when installed, with a fully thread-safe sharded pure-Python fallback.
+Automatically accelerated by the optional safe-Rust native backend
+(`atomix_stm._native`, `#![forbid(unsafe_code)]`, `gil_used = false`) when
+installed, with a thread-safe sharded pure-Python fallback.
 """
 
-from collections import OrderedDict
-from collections.abc import Iterator, MutableMapping
+import functools
 import threading
 import time
+from collections import OrderedDict, namedtuple
+from collections.abc import Iterable, Iterator, MutableMapping
 from typing import (
     Any,
     Callable,
-    Dict,
     Generic,
-    List,
     Optional,
-    Tuple,
     TypeVar,
     Union,
     cast,
 )
 
-from ._backend import (
-    HAS_NATIVE,
-    NativeAtomicBool as _NativeAtomicBool,
-    NativeAtomicInt as _NativeAtomicInt,
-    NativeConcurrentDict as _NativeConcurrentDict,
-)
+from ._backend import HAS_NATIVE
+from ._backend import NativeAtomicBool as _NativeAtomicBool
+from ._backend import NativeAtomicInt as _NativeAtomicInt
+from ._backend import NativeConcurrentDict as _NativeConcurrentDict
+from ._backend import NativeLRUCache as _NativeLRUCache
 
 K = TypeVar("K")
 V = TypeVar("V")
 T = TypeVar("T")
+
+CacheInfo = namedtuple("CacheInfo", ["hits", "misses", "maxsize", "currsize"])
 
 
 class _RemoveSentinel:
@@ -50,6 +50,91 @@ REMOVE = _RemoveSentinel()
 _MISSING = _MissingSentinel()
 
 
+class AtomicIntHandle:
+    """
+    Per-thread handle to a shared `AtomicInt` / `AtomicCounter`.
+
+    In Rust mode, each thread owns its own Python wrapper around the shared
+    `Arc<AtomicI64>`, eliminating CPython `PyObject` reference-count contention
+    across 8–32+ worker threads in tight increment loops.
+    """
+
+    __slots__ = ("_native", "_parent")
+
+    def __init__(
+        self, native_handle: Optional[Any], parent: Optional["AtomicInt"]
+    ) -> None:
+        self._native = native_handle
+        self._parent = parent
+
+    def get(self) -> int:
+        if self._native is not None:
+            return int(self._native.get())
+        assert self._parent is not None
+        return self._parent.get()
+
+    def set(self, value: int) -> None:
+        if self._native is not None:
+            self._native.set(int(value))
+            return
+        assert self._parent is not None
+        self._parent.set(value)
+
+    def get_and_set(self, value: int) -> int:
+        if self._native is not None:
+            return int(self._native.get_and_set(int(value)))
+        assert self._parent is not None
+        return self._parent.get_and_set(value)
+
+    def inc(self, delta: int = 1) -> int:
+        if self._native is not None:
+            return int(self._native.inc(int(delta)))
+        assert self._parent is not None
+        return self._parent.inc(delta)
+
+    def dec(self, delta: int = 1) -> int:
+        if self._native is not None:
+            return int(self._native.dec(int(delta)))
+        assert self._parent is not None
+        return self._parent.dec(delta)
+
+    def add_and_get(self, delta: int) -> int:
+        if self._native is not None:
+            return int(self._native.add_and_get(int(delta)))
+        assert self._parent is not None
+        return self._parent.add_and_get(delta)
+
+    def get_and_add(self, delta: int) -> int:
+        if self._native is not None:
+            return int(self._native.get_and_add(int(delta)))
+        assert self._parent is not None
+        return self._parent.get_and_add(delta)
+
+    def compare_and_swap(self, expected: int, new_value: int) -> bool:
+        if self._native is not None:
+            return bool(self._native.compare_and_swap(int(expected), int(new_value)))
+        assert self._parent is not None
+        return self._parent.compare_and_swap(expected, new_value)
+
+    def fetch_max(self, value: int) -> int:
+        if self._native is not None:
+            return int(self._native.fetch_max(int(value)))
+        assert self._parent is not None
+        return self._parent.fetch_max(value)
+
+    def fetch_min(self, value: int) -> int:
+        if self._native is not None:
+            return int(self._native.fetch_min(int(value)))
+        assert self._parent is not None
+        return self._parent.fetch_min(value)
+
+    def __int__(self) -> int:
+        return self.get()
+
+    def __repr__(self) -> str:
+        return f"AtomicIntHandle({self.get()})"
+
+
 class AtomicInt:
     """
     Thread-safe 64-bit signed atomic integer.
@@ -59,7 +144,7 @@ class AtomicInt:
     and a per-instance `threading.Lock` fallback in pure Python.
     """
 
-    __slots__ = ("_native", "_lock", "_value")
+    __slots__ = ("_lock", "_native", "_value")
 
     def __init__(self, initial: int = 0) -> None:
         self._native: Any = (
@@ -71,6 +156,12 @@ class AtomicInt:
             None if self._native is not None else threading.Lock()
         )
         self._value = int(initial)
+
+    def handle(self) -> AtomicIntHandle:
+        """Create an independent per-thread handle sharing the underlying atomic counter."""
+        if self._native is not None:
+            return AtomicIntHandle(self._native.handle(), None)
+        return AtomicIntHandle(None, self)
 
     def get(self) -> int:
         if self._native is not None:
@@ -194,7 +285,7 @@ class AtomicCounter(AtomicInt):
 class AtomicBool:
     """Thread-safe atomic boolean backed by hardware AtomicBool or lock fallback."""
 
-    __slots__ = ("_native", "_lock", "_value")
+    __slots__ = ("_lock", "_native", "_value")
 
     def __init__(self, initial: bool = False) -> None:
         self._native: Any = (
@@ -270,18 +361,29 @@ class ConcurrentDict(MutableMapping[K, V]):
     Sharded concurrent mapping designed for Python 3.13t / 3.14t Free-Threading.
 
     - Backed by `NativeConcurrentDict` (cache-line padded Rust shards with
-      deadlock-free out-of-lock `__eq__` / callbacks) when `_native` is installed.
-    - Pure-Python fallback uses `num_shards` independent striped locks and dicts.
-    - Iteration (`__iter__`, `keys`, `values`, `items`) and `snapshot()` collect a
-      per-shard weakly-consistent copy (acquiring one shard lock at a time) and
-      never raise `RuntimeError: dictionary changed size during iteration`.
+      unboxed primitive value storage, fast `str`/`i64` key paths, zero-heap
+      empty shards, and out-of-lock `__eq__` / callbacks preventing re-entrant
+      callback deadlocks) when `_native` is installed.
+    - Pure-Python fallback lazily allocates striped `(Lock, dict)` shards on
+      first write (tip: pass `num_shards=4` if creating thousands of small
+      per-request dicts).
+    - Iteration (`__iter__`, `keys`, `values`, `items`) and `snapshot()` collect
+      a per-shard weakly-consistent copy and never raise
+      `RuntimeError: dictionary changed size during iteration`.
     """
 
-    __slots__ = ("_native", "_shards", "_shard_mask", "_num_shards", "_size")
+    __slots__ = (
+        "_native",
+        "_num_shards",
+        "_shard_init_lock",
+        "_shard_mask",
+        "_shards",
+        "_size",
+    )
 
     def __init__(
         self,
-        initial: Optional[Union[Dict[K, V], Any]] = None,
+        initial: Optional[Union[dict[K, V], Any]] = None,
         *,
         num_shards: int = 64,
     ) -> None:
@@ -292,25 +394,44 @@ class ConcurrentDict(MutableMapping[K, V]):
 
         if HAS_NATIVE and _NativeConcurrentDict is not None:
             self._native: Any = _NativeConcurrentDict(num_shards)
-            self._shards: Tuple[Tuple[threading.Lock, Dict[K, V]], ...] = ()
+            self._shards: list[Optional[tuple[threading.RLock, dict[K, V]]]] = []
+            self._shard_init_lock: Optional[threading.Lock] = None
             self._size: Optional[AtomicCounter] = None
         else:
             self._native = None
-            self._shards = tuple((threading.Lock(), {}) for _ in range(num_shards))
+            self._shards = [None] * num_shards
+            self._shard_init_lock = threading.Lock()
             self._size = AtomicCounter(0)
 
         if initial is not None:
             if isinstance(initial, dict):
-                for k, v in initial.items():
-                    self[k] = v
+                if self._native is not None:
+                    self._native.put_many(initial)
+                else:
+                    for k, v in initial.items():
+                        self[k] = v
             else:
                 for k, v in initial:
                     self[k] = v
 
-    def _shard_for(self, key: K) -> Tuple[threading.Lock, Dict[K, V]]:
+    def _shard_idx(self, key: K) -> int:
         h = hash(key)
-        idx = (h ^ (h >> 16) ^ (h >> 32)) & self._shard_mask
-        return self._shards[idx]
+        return (h ^ (h >> 16) ^ (h >> 32)) & self._shard_mask
+
+    def _shard_for(
+        self, key: K, create: bool = True
+    ) -> Optional[tuple[threading.RLock, dict[K, V]]]:
+        idx = self._shard_idx(key)
+        shard = self._shards[idx]
+        if shard is not None or not create:
+            return shard
+        assert self._shard_init_lock is not None
+        with self._shard_init_lock:
+            shard = self._shards[idx]
+            if shard is None:
+                shard = (threading.RLock(), {})
+                self._shards[idx] = shard
+            return shard
 
     def __len__(self) -> int:
         if self._native is not None:
@@ -321,7 +442,10 @@ class ConcurrentDict(MutableMapping[K, V]):
     def __contains__(self, key: object) -> bool:
         if self._native is not None:
             return bool(self._native.contains(key))
-        lock, bucket = self._shard_for(cast(K, key))
+        shard = self._shard_for(cast(K, key), create=False)
+        if shard is None:
+            return False
+        lock, bucket = shard
         with lock:
             return key in bucket
 
@@ -335,7 +459,9 @@ class ConcurrentDict(MutableMapping[K, V]):
         if self._native is not None:
             self._native.set(key, value)
             return
-        lock, bucket = self._shard_for(key)
+        shard = self._shard_for(key, create=True)
+        assert shard is not None
+        lock, bucket = shard
         with lock:
             is_new = key not in bucket
             bucket[key] = value
@@ -347,7 +473,10 @@ class ConcurrentDict(MutableMapping[K, V]):
         if self._native is not None:
             self._native.pop(key, None, False)
             return
-        lock, bucket = self._shard_for(key)
+        shard = self._shard_for(key, create=False)
+        if shard is None:
+            raise KeyError(key)
+        lock, bucket = shard
         with lock:
             del bucket[key]
         assert self._size is not None
@@ -356,7 +485,10 @@ class ConcurrentDict(MutableMapping[K, V]):
     def get(self, key: K, default: Any = None) -> Any:
         if self._native is not None:
             return self._native.get(key, default)
-        lock, bucket = self._shard_for(key)
+        shard = self._shard_for(key, create=False)
+        if shard is None:
+            return default
+        lock, bucket = shard
         with lock:
             return bucket.get(key, default)
 
@@ -365,7 +497,12 @@ class ConcurrentDict(MutableMapping[K, V]):
             if default is _MISSING:
                 return self._native.pop(key, None, False)
             return self._native.pop(key, default, True)
-        lock, bucket = self._shard_for(key)
+        shard = self._shard_for(key, create=False)
+        if shard is None:
+            if default is _MISSING:
+                raise KeyError(key)
+            return default
+        lock, bucket = shard
         with lock:
             if key in bucket:
                 val = bucket.pop(key)
@@ -383,7 +520,9 @@ class ConcurrentDict(MutableMapping[K, V]):
         """Atomically insert `(key, value)` only if `key` is absent. Returns True if inserted."""
         if self._native is not None:
             return bool(self._native.put_if_absent(key, value))
-        lock, bucket = self._shard_for(key)
+        shard = self._shard_for(key, create=True)
+        assert shard is not None
+        lock, bucket = shard
         with lock:
             if key in bucket:
                 return False
@@ -397,15 +536,32 @@ class ConcurrentDict(MutableMapping[K, V]):
         Return the existing value for `key`, or insert and return `default`
         (if callable, `default()` is invoked at most once to construct the value).
 
-        Safe against concurrent `pop(key)` races (never raises spurious KeyError).
+        For storing callable objects as literal values, use `put_if_absent()` or
+        `get_or_insert_with(key, lambda: my_fn)`.
         """
         existing = self.get(key, _MISSING)
         if existing is not _MISSING:
             return cast(V, existing)
         candidate = default() if callable(default) else default
         while True:
-            if self.put_if_absent(key, cast(V, candidate)):
-                return cast(V, candidate)
+            if self.put_if_absent(key, candidate):
+                return candidate
+            existing = self.get(key, _MISSING)
+            if existing is not _MISSING:
+                return cast(V, existing)
+
+    def get_or_insert_with(self, key: K, factory: Callable[[], V]) -> V:
+        """
+        Return the existing value for `key`, or invoke `factory()` (at most once)
+        and insert the returned value without ambiguity for callable values.
+        """
+        existing = self.get(key, _MISSING)
+        if existing is not _MISSING:
+            return cast(V, existing)
+        candidate = factory()
+        while True:
+            if self.put_if_absent(key, candidate):
+                return candidate
             existing = self.get(key, _MISSING)
             if existing is not _MISSING:
                 return cast(V, existing)
@@ -414,7 +570,10 @@ class ConcurrentDict(MutableMapping[K, V]):
         """Atomically replace `key`'s value with `new_value` iff current value == `expected`."""
         if self._native is not None:
             return bool(self._native.compare_and_swap(key, expected, new_value))
-        lock, bucket = self._shard_for(key)
+        shard = self._shard_for(key, create=False)
+        if shard is None:
+            return False
+        lock, bucket = shard
         with lock:
             if key not in bucket:
                 return False
@@ -434,7 +593,9 @@ class ConcurrentDict(MutableMapping[K, V]):
         """
         if self._native is not None:
             return self._native.compute(key, fn, REMOVE)
-        lock, bucket = self._shard_for(key)
+        shard = self._shard_for(key, create=True)
+        assert shard is not None
+        lock, bucket = shard
         size_delta = 0
         with lock:
             existed = key in bucket
@@ -482,7 +643,9 @@ class ConcurrentDict(MutableMapping[K, V]):
 
             return cast(V, self._native.compute(key, _adapter, REMOVE, 10000, _MISSING))
 
-        lock, bucket = self._shard_for(key)
+        shard = self._shard_for(key, create=True)
+        assert shard is not None
+        lock, bucket = shard
         inserted = False
         with lock:
             if key in bucket:
@@ -499,60 +662,102 @@ class ConcurrentDict(MutableMapping[K, V]):
             self._size.inc(1)
         return new_val
 
+    def get_many(self, keys: Iterable[K], default: Any = None) -> list[Any]:
+        """Batch lookup amortizing the Python↔Rust boundary across multiple keys."""
+        if self._native is not None:
+            return cast(list[Any], self._native.get_many(keys, default))
+        return [self.get(k, default) for k in keys]
+
+    def put_many(self, items: Union[dict[K, V], Iterable[tuple[K, V]]]) -> int:
+        """Batch insert/update from a dict or iterable of `(key, value)` pairs."""
+        if self._native is not None:
+            return int(self._native.put_many(items))
+        count = 0
+        if isinstance(items, dict):
+            for k, v in items.items():
+                self[k] = v
+                count += 1
+        else:
+            for k, v in items:
+                self[k] = v
+                count += 1
+        return count
+
+    def delete_many(self, keys: Iterable[K]) -> int:
+        """Batch delete keys; returns the count of keys actually removed."""
+        if self._native is not None:
+            return int(self._native.delete_many(keys))
+        removed = 0
+        sentinel = object()
+        for k in keys:
+            if self.pop(k, sentinel) is not sentinel:
+                removed += 1
+        return removed
+
     def clear(self) -> None:
         if self._native is not None:
             self._native.clear()
             return
         removed = 0
-        for lock, bucket in self._shards:
-            with lock:
-                removed += len(bucket)
-                bucket.clear()
+        for shard in self._shards:
+            if shard is not None:
+                lock, bucket = shard
+                with lock:
+                    removed += len(bucket)
+                    bucket.clear()
         if removed:
             assert self._size is not None
             self._size.dec(removed)
 
-    def snapshot(self) -> Dict[K, V]:
+    def snapshot(self) -> dict[K, V]:
         """Return a shallow dict copy across all shards (safe during concurrent mutations)."""
         if self._native is not None:
-            return cast(Dict[K, V], self._native.snapshot())
-        result: Dict[K, V] = {}
-        for lock, bucket in self._shards:
-            with lock:
-                if bucket:
-                    result.update(bucket)
+            return cast(dict[K, V], self._native.snapshot())
+        result: dict[K, V] = {}
+        for shard in self._shards:
+            if shard is not None:
+                lock, bucket = shard
+                with lock:
+                    if bucket:
+                        result.update(bucket)
         return result
 
     def __iter__(self) -> Iterator[K]:
         if self._native is not None:
-            return iter(cast(List[K], self._native.keys_list()))
-        keys: List[K] = []
-        for lock, bucket in self._shards:
-            with lock:
-                keys.extend(bucket.keys())
+            return iter(cast(list[K], self._native.keys_list()))
+        keys: list[K] = []
+        for shard in self._shards:
+            if shard is not None:
+                lock, bucket = shard
+                with lock:
+                    keys.extend(bucket.keys())
         return iter(keys)
 
     def keys(self) -> Any:
         if self._native is not None:
-            return cast(List[K], self._native.keys_list())
+            return cast(list[K], self._native.keys_list())
         return list(self.__iter__())
 
     def values(self) -> Any:
         if self._native is not None:
-            return cast(List[V], self._native.values_list())
-        vals: List[V] = []
-        for lock, bucket in self._shards:
-            with lock:
-                vals.extend(bucket.values())
+            return cast(list[V], self._native.values_list())
+        vals: list[V] = []
+        for shard in self._shards:
+            if shard is not None:
+                lock, bucket = shard
+                with lock:
+                    vals.extend(bucket.values())
         return vals
 
     def items(self) -> Any:
         if self._native is not None:
-            return cast(List[Tuple[K, V]], self._native.items_list())
-        pairs: List[Tuple[K, V]] = []
-        for lock, bucket in self._shards:
-            with lock:
-                pairs.extend(bucket.items())
+            return cast(list[tuple[K, V]], self._native.items_list())
+        pairs: list[tuple[K, V]] = []
+        for shard in self._shards:
+            if shard is not None:
+                lock, bucket = shard
+                with lock:
+                    pairs.extend(bucket.items())
         return pairs
 
     def __repr__(self) -> str:
@@ -560,35 +765,41 @@ class ConcurrentDict(MutableMapping[K, V]):
 
 
 class _LRUShard(Generic[K, V]):
-    __slots__ = ("lock", "capacity", "data", "inflight")
+    __slots__ = ("capacity", "data", "inflight", "lock")
 
     def __init__(self, capacity: int) -> None:
         self.lock = threading.Lock()
         self.capacity = capacity
-        # key -> (value, expire_monotonic_or_none)
-        self.data: OrderedDict[K, Tuple[V, Optional[float]]] = OrderedDict()
+        # key -> (value, expire_monotonic_or_none, ttl_duration_or_none)
+        self.data: OrderedDict[K, tuple[V, Optional[float], Optional[float]]] = (
+            OrderedDict()
+        )
         # key -> Event for singleflight coalescing in get_or_compute()
-        self.inflight: Dict[K, threading.Event] = {}
+        self.inflight: dict[K, threading.Event] = {}
 
 
 class ThreadSafeLRUCache(Generic[K, V]):
     """
-    Sharded Thread-Safe LRU Cache with optional TTL and lock-free hit/miss telemetry.
+    Sharded Thread-Safe SIEVE / LRU Cache with optional TTL/TTI and per-key
+    singleflight coalescing.
 
-    Eliminates the single global lock bottleneck of `functools.lru_cache` under
-    Python 3.13t / 3.14t Free-Threading by partitioning entries across power-of-2
-    LRU shards while maintaining exact total capacity.
+    - Automatically backed by safe-Rust `NativeLRUCache` (`#![forbid(unsafe_code)]`,
+      `gil_used = false`) when `atomix_stm._native` is installed.
+    - Pure-Python fallback uses striped `OrderedDict` shards with identical semantics.
     """
 
     __slots__ = (
-        "_maxsize",
         "_default_ttl",
-        "_shards",
-        "_shard_mask",
-        "_hits",
-        "_misses",
         "_evictions",
         "_expirations",
+        "_hits",
+        "_maxsize",
+        "_misses",
+        "_native",
+        "_policy",
+        "_shard_mask",
+        "_shards",
+        "_tti",
     )
 
     def __init__(
@@ -597,6 +808,8 @@ class ThreadSafeLRUCache(Generic[K, V]):
         *,
         ttl: Optional[float] = None,
         num_shards: int = 16,
+        policy: str = "sieve",
+        tti: bool = False,
     ) -> None:
         if maxsize <= 0:
             raise ValueError("maxsize must be positive")
@@ -604,17 +817,35 @@ class ThreadSafeLRUCache(Generic[K, V]):
             raise ValueError("num_shards must be a positive power of two")
         if ttl is not None and ttl <= 0:
             raise ValueError("ttl must be positive when specified")
+        policy_norm = policy.lower()
+        if policy_norm not in ("sieve", "lru"):
+            raise ValueError("policy must be 'sieve' or 'lru'")
 
-        # Clamp effective shard count to largest power-of-two <= min(num_shards, maxsize)
+        self._maxsize = maxsize
+        self._default_ttl = ttl
+        self._policy = policy_norm
+        self._tti = tti
+
+        if HAS_NATIVE and _NativeLRUCache is not None:
+            self._native: Any = _NativeLRUCache(
+                maxsize, ttl, num_shards, policy_norm, tti
+            )
+            self._shards: tuple[_LRUShard[K, V], ...] = ()
+            self._shard_mask = 0
+            self._hits: Optional[AtomicCounter] = None
+            self._misses: Optional[AtomicCounter] = None
+            self._evictions: Optional[AtomicCounter] = None
+            self._expirations: Optional[AtomicCounter] = None
+            return
+
+        self._native = None
         eff_shards = 1
         while (eff_shards << 1) <= min(num_shards, maxsize):
             eff_shards <<= 1
 
         base_cap, rem = divmod(maxsize, eff_shards)
-        self._maxsize = maxsize
-        self._default_ttl = ttl
         self._shard_mask = eff_shards - 1
-        self._shards: Tuple[_LRUShard[K, V], ...] = tuple(
+        self._shards = tuple(
             _LRUShard(base_cap + (1 if i < rem else 0)) for i in range(eff_shards)
         )
         self._hits = AtomicCounter(0)
@@ -628,14 +859,18 @@ class ThreadSafeLRUCache(Generic[K, V]):
         return self._shards[idx]
 
     def get(self, key: K, default: Any = None) -> Any:
+        if self._native is not None:
+            return self._native.get(key, default)
+        assert self._hits is not None and self._misses is not None
+        assert self._expirations is not None
         shard = self._shard_for(key)
-        now = time.monotonic() if self._default_ttl is not None else 0.0
+        now = time.monotonic() if (self._default_ttl is not None or self._tti) else 0.0
         with shard.lock:
             entry = shard.data.get(key)
             if entry is None:
                 self._misses.inc(1)
                 return default
-            val, expires_at = entry
+            val, expires_at, ttl_dur = entry
             if expires_at is not None:
                 if now == 0.0:
                     now = time.monotonic()
@@ -644,13 +879,19 @@ class ThreadSafeLRUCache(Generic[K, V]):
                     self._expirations.inc(1)
                     self._misses.inc(1)
                     return default
+                if self._tti and ttl_dur is not None:
+                    shard.data[key] = (val, now + ttl_dur, ttl_dur)
             shard.data.move_to_end(key)
             self._hits.inc(1)
             return val
 
     def put(self, key: K, value: V, *, ttl: Optional[float] = None) -> None:
+        if self._native is not None:
+            self._native.put(key, value, ttl)
+            return
         if ttl is not None and ttl <= 0:
             raise ValueError("ttl must be positive when specified")
+        assert self._expirations is not None and self._evictions is not None
         eff_ttl = ttl if ttl is not None else self._default_ttl
         now = time.monotonic()
         expires_at = (now + eff_ttl) if eff_ttl is not None else None
@@ -659,14 +900,13 @@ class ThreadSafeLRUCache(Generic[K, V]):
         expired_count = 0
         with shard.lock:
             if key in shard.data:
-                shard.data[key] = (value, expires_at)
+                shard.data[key] = (value, expires_at, eff_ttl)
                 shard.data.move_to_end(key)
             else:
                 if len(shard.data) >= shard.capacity:
-                    # Purge expired entries in this shard before evicting any live entry.
                     expired_keys = [
                         k
-                        for k, (_, exp) in shard.data.items()
+                        for k, (_, exp, _) in shard.data.items()
                         if exp is not None and now >= exp
                     ]
                     for k in expired_keys:
@@ -675,7 +915,7 @@ class ThreadSafeLRUCache(Generic[K, V]):
                     if len(shard.data) >= shard.capacity:
                         shard.data.popitem(last=False)
                         evicted = True
-                shard.data[key] = (value, expires_at)
+                shard.data[key] = (value, expires_at, eff_ttl)
         if expired_count:
             self._expirations.inc(expired_count)
         if evicted:
@@ -692,8 +932,12 @@ class ThreadSafeLRUCache(Generic[K, V]):
         Lookup `key`; on miss coalesce concurrent callers (singleflight) so
         `factory()` runs once outside the shard lock, preventing cache stampedes.
         """
+        if self._native is not None:
+            return cast(V, self._native.get_or_compute(key, factory, ttl))
         if ttl is not None and ttl <= 0:
             raise ValueError("ttl must be positive when specified")
+        assert self._hits is not None and self._misses is not None
+        assert self._expirations is not None and self._evictions is not None
         eff_ttl = ttl if ttl is not None else self._default_ttl
         shard = self._shard_for(key)
 
@@ -706,8 +950,10 @@ class ThreadSafeLRUCache(Generic[K, V]):
             with shard.lock:
                 existing = shard.data.get(key)
                 if existing is not None:
-                    ex_val, ex_exp = existing
+                    ex_val, ex_exp, ex_dur = existing
                     if ex_exp is None or now < ex_exp:
+                        if self._tti and ex_dur is not None:
+                            shard.data[key] = (ex_val, now + ex_dur, ex_dur)
                         shard.data.move_to_end(key)
                         self._hits.inc(1)
                         return ex_val
@@ -736,13 +982,13 @@ class ThreadSafeLRUCache(Generic[K, V]):
                 expired_count = 0
                 with shard.lock:
                     if key in shard.data:
-                        shard.data[key] = (value, expires_at)
+                        shard.data[key] = (value, expires_at, eff_ttl)
                         shard.data.move_to_end(key)
                     else:
                         if len(shard.data) >= shard.capacity:
                             expired_keys = [
                                 k
-                                for k, (_, exp) in shard.data.items()
+                                for k, (_, exp, _) in shard.data.items()
                                 if exp is not None and now_done >= exp
                             ]
                             for k in expired_keys:
@@ -751,7 +997,7 @@ class ThreadSafeLRUCache(Generic[K, V]):
                             if len(shard.data) >= shard.capacity:
                                 shard.data.popitem(last=False)
                                 evicted = True
-                        shard.data[key] = (value, expires_at)
+                        shard.data[key] = (value, expires_at, eff_ttl)
                 if expired_count:
                     self._expirations.inc(expired_count)
                 if evicted:
@@ -763,25 +1009,69 @@ class ThreadSafeLRUCache(Generic[K, V]):
                         del shard.inflight[key]
                 lead_event.set()
 
+    def get_many(self, keys: Iterable[K], default: Any = None) -> list[Any]:
+        """Batch lookup across keys."""
+        if self._native is not None:
+            return cast(list[Any], self._native.get_many(keys, default))
+        return [self.get(k, default) for k in keys]
+
+    def put_many(
+        self,
+        items: Union[dict[K, V], Iterable[tuple[K, V]]],
+        *,
+        ttl: Optional[float] = None,
+    ) -> int:
+        """Batch insert from a dict or iterable of `(key, value)` pairs."""
+        if self._native is not None:
+            return int(self._native.put_many(items, ttl))
+        count = 0
+        if isinstance(items, dict):
+            for k, v in items.items():
+                self.put(k, v, ttl=ttl)
+                count += 1
+        else:
+            for k, v in items:
+                self.put(k, v, ttl=ttl)
+                count += 1
+        return count
+
+    def delete_many(self, keys: Iterable[K]) -> int:
+        """Batch delete keys; returns number of keys removed."""
+        if self._native is not None:
+            return int(self._native.delete_many(keys))
+        removed = 0
+        for k in keys:
+            if self.delete(k):
+                removed += 1
+        return removed
+
     def delete(self, key: K) -> bool:
+        if self._native is not None:
+            return bool(self._native.delete(key))
         shard = self._shard_for(key)
         with shard.lock:
             return shard.data.pop(key, None) is not None
 
     def clear(self) -> None:
+        if self._native is not None:
+            self._native.clear()
+            return
         for shard in self._shards:
             with shard.lock:
                 shard.data.clear()
 
     def purge_expired(self) -> int:
         """Actively remove expired entries across all shards; returns count removed."""
+        if self._native is not None:
+            return int(self._native.purge_expired())
+        assert self._expirations is not None
         now = time.monotonic()
         removed = 0
         for shard in self._shards:
             with shard.lock:
                 expired_keys = [
                     k
-                    for k, (_, exp) in shard.data.items()
+                    for k, (_, exp, _) in shard.data.items()
                     if exp is not None and now >= exp
                 ]
                 for k in expired_keys:
@@ -805,29 +1095,35 @@ class ThreadSafeLRUCache(Generic[K, V]):
             raise KeyError(key)
 
     def __contains__(self, key: object) -> bool:
-        """Pure read-only membership check (does not alter LRU order or hit/miss stats)."""
+        """Pure read-only membership check (does not alter eviction state or hit/miss stats)."""
+        if self._native is not None:
+            return bool(self._native.contains(key))
         shard = self._shard_for(cast(K, key))
         now = time.monotonic()
         with shard.lock:
             entry = shard.data.get(cast(K, key))
             if entry is None:
                 return False
-            _, expires_at = entry
-            if expires_at is not None and now >= expires_at:
-                return False
-            return True
+            _, expires_at, _ = entry
+            return not (expires_at is not None and now >= expires_at)
 
     def __len__(self) -> int:
+        if self._native is not None:
+            return len(self._native)
         now = time.monotonic()
         total = 0
         for shard in self._shards:
             with shard.lock:
-                for _, exp in shard.data.values():
+                for _, exp, _ in shard.data.values():
                     if exp is None or now < exp:
                         total += 1
         return total
 
-    def stats(self) -> Dict[str, Any]:
+    def stats(self) -> dict[str, Any]:
+        if self._native is not None:
+            return cast(dict[str, Any], self._native.stats())
+        assert self._hits is not None and self._misses is not None
+        assert self._evictions is not None and self._expirations is not None
         hits = self._hits.get()
         misses = self._misses.get()
         total = hits + misses
@@ -835,9 +1131,92 @@ class ThreadSafeLRUCache(Generic[K, V]):
             "maxsize": self._maxsize,
             "size": len(self),
             "shards": len(self._shards),
+            "policy": self._policy,
+            "tti": self._tti,
             "hits": hits,
             "misses": misses,
             "hit_rate": (hits / total) if total > 0 else 0.0,
             "evictions": self._evictions.get(),
             "expirations": self._expirations.get(),
+            "backend": "python",
         }
+
+
+def _make_cache_key(args: tuple[Any, ...], kwargs: dict[str, Any], typed: bool) -> Any:
+    if not kwargs and not typed:
+        if len(args) == 1 and type(args[0]) in (int, str):
+            return args[0]
+        return args
+    key_parts: list[Any] = list(args)
+    if kwargs:
+        key_parts.append(_MISSING)
+        for item in sorted(kwargs.items()):
+            key_parts.append(item)
+    if typed:
+        key_parts.extend(type(v) for v in args)
+        if kwargs:
+            key_parts.extend(type(v) for _, v in sorted(kwargs.items()))
+    return tuple(key_parts)
+
+
+def lru_cache(
+    fn: Optional[Callable[..., Any]] = None,
+    *,
+    maxsize: int = 1024,
+    ttl: Optional[float] = None,
+    num_shards: int = 16,
+    policy: str = "sieve",
+    tti: bool = False,
+    typed: bool = False,
+) -> Any:
+    """
+    Drop-in free-threading replacement for `@functools.lru_cache` backed by
+    `ThreadSafeLRUCache` (safe-Rust `NativeLRUCache` when `_native` is installed).
+
+    Provides `.cache_info()` (`CacheInfo(hits, misses, maxsize, currsize)`),
+    `.cache_clear()`, `.cache_stats()`, and `.cache`, with per-key singleflight
+    coalescing and optional TTL/TTI.
+
+    Usage:
+        @lru_cache
+        def fib(n: int) -> int: ...
+
+        @lru_cache(maxsize=4096, ttl=60.0, policy="sieve")
+        def fetch_profile(user_id: str) -> dict: ...
+    """
+
+    def decorator(func: Callable[..., Any]) -> Any:
+        cache: ThreadSafeLRUCache[Any, Any] = ThreadSafeLRUCache(
+            maxsize=maxsize,
+            ttl=ttl,
+            num_shards=num_shards,
+            policy=policy,
+            tti=tti,
+        )
+
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            key = _make_cache_key(args, kwargs, typed)
+            return cache.get_or_compute(key, lambda: func(*args, **kwargs))
+
+        def cache_info() -> Any:
+            st = cache.stats()
+            return CacheInfo(
+                hits=st["hits"],
+                misses=st["misses"],
+                maxsize=st["maxsize"],
+                currsize=st["size"],
+            )
+
+        def cache_clear() -> None:
+            cache.clear()
+
+        wrapper.cache_info = cache_info  # type: ignore[attr-defined]
+        wrapper.cache_clear = cache_clear  # type: ignore[attr-defined]
+        wrapper.cache_stats = cache.stats  # type: ignore[attr-defined]
+        wrapper.cache = cache  # type: ignore[attr-defined]
+        return wrapper
+
+    if fn is not None and callable(fn):
+        return decorator(fn)
+    return decorator

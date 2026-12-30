@@ -1,18 +1,15 @@
-from collections import deque
 import contextvars
 import logging
 import threading
 import time
+from collections import deque
 from typing import (
     Any,
     Callable,
     ClassVar,
-    Deque,
     Generic,
     Iterator,
-    List,
     Optional,
-    Tuple,
     TypeVar,
     cast,
 )
@@ -49,7 +46,7 @@ class _PersistentQueue(Generic[T]):
     - len():     O(1) worst-case
     """
 
-    __slots__ = ("_front", "_rear", "_length", "_first_rear")
+    __slots__ = ("_first_rear", "_front", "_length", "_rear")
 
     def __init__(
         self,
@@ -74,7 +71,7 @@ class _PersistentQueue(Generic[T]):
             first_rear,
         )
 
-    def dequeue(self) -> Tuple[T, "_PersistentQueue[T]"]:
+    def dequeue(self) -> tuple[T, "_PersistentQueue[T]"]:
         if self._length == 0:
             raise IndexError("Dequeue from empty persistent queue")
         if self._front is not None:
@@ -122,13 +119,12 @@ class _PersistentQueue(Generic[T]):
             yield node.head
             node = node.tail
         if self._rear is not None:
-            buf: List[T] = []
+            buf: list[T] = []
             node = self._rear
             while node is not None:
                 buf.append(node.head)
                 node = node.tail
-            for item in reversed(buf):
-                yield item
+            yield from reversed(buf)
 
 
 class STMQueue(Generic[T]):
@@ -256,7 +252,7 @@ class STMQueue(Generic[T]):
                 self._cond.wait(timeout=wait_time)
 
     def peek(self) -> Optional[T]:
-        result: List[Optional[T]] = [None]
+        result: list[Optional[T]] = [None]
 
         @atomically
         def _do() -> None:
@@ -296,26 +292,26 @@ class STMAgent(Generic[T]):
     """Asynchronous agent for managing shared state with strict per-agent FIFO execution."""
 
     __slots__ = (
-        "_ref",
+        "_draining",
         "_errors",
         "_lock",
-        "_pending_count_lock",
         "_pending",
         "_pending_count",
+        "_pending_count_lock",
         "_queue",
-        "_draining",
+        "_ref",
     )
     _agent_pool: ClassVar[Optional[Any]] = None
     _agent_pool_lock = threading.Lock()
 
     def __init__(self, initial_value: T, name: Optional[str] = None) -> None:
         self._ref = Ref(initial_value, name=name)
-        self._errors: List[Exception] = []
+        self._errors: list[Exception] = []
         self._lock = threading.Lock()
         self._pending_count_lock = threading.Lock()
         self._pending = threading.Condition(self._pending_count_lock)
         self._pending_count = 0
-        self._queue: Deque[Tuple[Callable[..., T], Tuple[Any, ...], Any]] = deque()
+        self._queue: deque[tuple[Callable[..., T], tuple[Any, ...], Any]] = deque()
         self._draining = False
 
     def _drain(self) -> None:
@@ -378,26 +374,28 @@ class STMAgent(Generic[T]):
         return self.deref()
 
     @property
-    def errors(self) -> List[Exception]:
+    def errors(self) -> list[Exception]:
         with self._lock:
             return list(self._errors)
 
-    def clear_errors(self) -> List[Exception]:
+    def clear_errors(self) -> list[Exception]:
         with self._lock:
             errs = list(self._errors)
             self._errors.clear()
             return errs
 
-    def await_value(self, timeout: float = 10.0) -> T:
+    def await_value(self, timeout: float = 10.0, *, raise_on_timeout: bool = True) -> T:
         deadline = time.monotonic() + timeout
         with self._pending_count_lock:
             while self._pending_count > 0:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutException(
-                        f"STMAgent {self._ref.name or ''} await_value timed out after {timeout}s "
-                        f"with {self._pending_count} pending action(s)"
-                    )
+                    if raise_on_timeout:
+                        raise TimeoutException(
+                            f"STMAgent {self._ref.name or ''} await_value timed out after {timeout}s "
+                            f"with {self._pending_count} pending action(s)"
+                        )
+                    break
                 self._pending.wait(timeout=remaining)
         return self.deref()
 
@@ -452,7 +450,7 @@ class STMPromise(Generic[T]):
     notified strictly after commit via post-commit hooks.
     """
 
-    __slots__ = ("_state", "_lock", "_cond", "_name")
+    __slots__ = ("_cond", "_lock", "_name", "_state")
 
     def __init__(self, name: Optional[str] = None) -> None:
         self._state: Ref[tuple[bool, Optional[T]]] = Ref(
@@ -534,7 +532,7 @@ class STMChannel(Generic[T]):
     Enables message passing with atomic transactions, buffering, and backpressure.
     """
 
-    __slots__ = ("_queue", "_name")
+    __slots__ = ("_name", "_queue")
 
     def __init__(self, maxsize: int = 0, name: Optional[str] = None) -> None:
         self._queue: STMQueue[T] = STMQueue(maxsize=maxsize, name=name)

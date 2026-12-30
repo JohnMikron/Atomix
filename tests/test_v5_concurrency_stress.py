@@ -12,20 +12,19 @@ import random
 import threading
 import time
 import unittest
-from typing import List
 
 from atomix_stm import (
+    BACKEND_NAME,
+    HAS_NATIVE,
+    REMOVE,
     AsyncSTMChannel,
     AsyncSTMPromise,
     AtomicBool,
     AtomicCounter,
     AtomicInt,
-    BACKEND_NAME,
     ConcurrentDict,
     FastPersistentHashMap,
-    HAS_NATIVE,
     QueueClosedException,
-    REMOVE,
     Ref,
     STMQueue,
     ThreadSafeLRUCache,
@@ -85,7 +84,7 @@ class TestV5CoreConcurrencyBugFixes(unittest.TestCase):
         r1 = Ref(100)
         r2 = Ref(100)
         iterations = 400
-        errors: List[BaseException] = []
+        errors: list[BaseException] = []
         barrier = threading.Barrier(2)
 
         def worker_a() -> None:
@@ -140,7 +139,7 @@ class TestV5CoreConcurrencyBugFixes(unittest.TestCase):
         """Regression test for Bug #2: `_seqlock.write` executes inside `Ref._lock`."""
         r = Ref(0)
         stop = threading.Event()
-        errors: List[BaseException] = []
+        errors: list[BaseException] = []
 
         def writer(wid: int) -> None:
             try:
@@ -177,7 +176,7 @@ class TestV5CoreConcurrencyBugFixes(unittest.TestCase):
     def test_reset_preserves_mvcc_history_monotonicity(self) -> None:
         """Regression test for Bug #3: concurrent Ref.reset() & dosync keep history monotonic."""
         r = Ref(0, min_history=1, max_history=500)
-        errors: List[BaseException] = []
+        errors: list[BaseException] = []
 
         def do_resets() -> None:
             try:
@@ -252,7 +251,7 @@ class TestV5CoreConcurrencyBugFixes(unittest.TestCase):
         """8-thread, 50-account concurrent transfer stress test."""
         accounts = [Ref(1000) for _ in range(50)]
         expected_total = 50 * 1000
-        errors: List[BaseException] = []
+        errors: list[BaseException] = []
         barrier = threading.Barrier(8)
 
         def worker(tid: int) -> None:
@@ -287,9 +286,9 @@ class TestV5CoreConcurrencyBugFixes(unittest.TestCase):
         q: STMQueue[int] = STMQueue(maxsize=64)
         total_items = 2000
         produced = AtomicCounter(0)
-        consumed: List[int] = []
+        consumed: list[int] = []
         consumed_lock = threading.Lock()
-        errors: List[BaseException] = []
+        errors: list[BaseException] = []
 
         def producer(pid: int) -> None:
             try:
@@ -390,7 +389,7 @@ class TestV5DropInConcurrentPrimitives(unittest.TestCase):
 
         cd.clear()
         barrier = threading.Barrier(8)
-        errors: List[BaseException] = []
+        errors: list[BaseException] = []
 
         def worker(tid: int) -> None:
             try:
@@ -432,7 +431,7 @@ class TestV5DropInConcurrentPrimitives(unittest.TestCase):
             maxsize=128, num_shards=16
         )
         barrier = threading.Barrier(8)
-        errors: List[BaseException] = []
+        errors: list[BaseException] = []
 
         def worker(tid: int) -> None:
             try:
@@ -543,7 +542,7 @@ class TestV5AsyncSTMBridge(unittest.TestCase):
     def test_async_stm_channel_thread_to_asyncio_bridge_and_backpressure(self) -> None:
         async def _run() -> None:
             ch: AsyncSTMChannel[int] = AsyncSTMChannel(maxsize=8)
-            received: List[int] = []
+            received: list[int] = []
 
             def sync_producer() -> None:
                 for i in range(100):
@@ -572,7 +571,7 @@ class TestV5AsyncSTMBridge(unittest.TestCase):
                     await ch2.send(i, timeout=2.0)
                 ch2.close()
 
-            async def consumer_async() -> List[int]:
+            async def consumer_async() -> list[int]:
                 out = []
                 async for x in ch2:
                     await asyncio.sleep(0.002)
