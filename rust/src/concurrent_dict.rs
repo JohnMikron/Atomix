@@ -37,7 +37,11 @@ impl StoredVal {
             }
         } else if val.is_exact_instance_of::<PyFloat>() {
             if let Ok(f) = val.extract::<f64>() {
-                return StoredVal::Float(f);
+                // Keep NaN boxed as Py<PyAny> so `compare_and_swap` preserves
+                // exact Python object identity (`cur is expected`) parity.
+                if !f.is_nan() {
+                    return StoredVal::Float(f);
+                }
             }
         } else if val.is_exact_instance_of::<PyString>() {
             if let Ok(s) = val.extract::<&str>() {
@@ -81,11 +85,13 @@ impl StoredVal {
 }
 
 /// Fast key representation avoiding Python `__eq__` round-trips and bucket `Vec`
-/// cloning for exact `str` and `i64` keys while preserving full Python equality
-/// semantics (e.g. `1 == True` or custom `__eq__`) via fallback when any key is `Py`.
+/// cloning for exact `str`, `i64`, and small (`<= 8`) pure `str`/`i64` `tuple`
+/// keys while preserving full Python equality semantics (e.g. `1 == True` or
+/// `(1, 1) == (1, True)` or custom `__eq__`) via fallback when any key is `Py`.
 pub(crate) enum FastKey {
     Str(Arc<str>),
     Int(i64),
+    Tuple(Box<[FastKey]>),
     Py(Py<PyAny>),
 }
 
@@ -100,6 +106,34 @@ impl FastKey {
             if let Ok(i) = key.extract::<i64>() {
                 return FastKey::Int(i);
             }
+        } else if key.is_exact_instance_of::<PyTuple>() {
+            if let Ok(tup) = key.cast::<PyTuple>() {
+                let n = tup.len();
+                if n <= 8 {
+                    let mut elems: Vec<FastKey> = Vec::with_capacity(n);
+                    let mut all_primitive = true;
+                    for item in tup.iter() {
+                        if item.is_exact_instance_of::<PyString>() {
+                            if let Ok(s) = item.extract::<&str>() {
+                                elems.push(FastKey::Str(Arc::from(s)));
+                                continue;
+                            }
+                        } else if item.is_exact_instance_of::<PyInt>()
+                            && !item.is_exact_instance_of::<PyBool>()
+                        {
+                            if let Ok(i) = item.extract::<i64>() {
+                                elems.push(FastKey::Int(i));
+                                continue;
+                            }
+                        }
+                        all_primitive = false;
+                        break;
+                    }
+                    if all_primitive {
+                        return FastKey::Tuple(elems.into_boxed_slice());
+                    }
+                }
+            }
         }
         FastKey::Py(key.clone().unbind())
     }
@@ -109,6 +143,10 @@ impl FastKey {
         match self {
             FastKey::Str(s) => PyString::new(py, s.as_ref()).into_any().unbind(),
             FastKey::Int(i) => i.into_pyobject(py).unwrap().into_any().unbind(),
+            FastKey::Tuple(items) => {
+                let py_items: Vec<Py<PyAny>> = items.iter().map(|e| e.to_py(py)).collect();
+                PyTuple::new(py, py_items).unwrap().into_any().unbind()
+            }
             FastKey::Py(obj) => obj.clone_ref(py),
         }
     }
@@ -118,6 +156,10 @@ impl FastKey {
         match self {
             FastKey::Str(s) => FastKey::Str(Arc::clone(s)),
             FastKey::Int(i) => FastKey::Int(*i),
+            FastKey::Tuple(items) => {
+                let cloned: Vec<FastKey> = items.iter().map(|e| e.clone_with_py(py)).collect();
+                FastKey::Tuple(cloned.into_boxed_slice())
+            }
             FastKey::Py(obj) => FastKey::Py(obj.clone_ref(py)),
         }
     }
@@ -138,7 +180,25 @@ impl FastKey {
         match (self, other) {
             (FastKey::Str(a), FastKey::Str(b)) => Some(a == b),
             (FastKey::Int(a), FastKey::Int(b)) => Some(a == b),
-            (FastKey::Str(_), FastKey::Int(_)) | (FastKey::Int(_), FastKey::Str(_)) => Some(false),
+            (FastKey::Tuple(a), FastKey::Tuple(b)) => {
+                if a.len() != b.len() {
+                    return Some(false);
+                }
+                for (ea, eb) in a.iter().zip(b.iter()) {
+                    match ea.fast_eq(eb) {
+                        Some(true) => {}
+                        Some(false) => return Some(false),
+                        None => return None,
+                    }
+                }
+                Some(true)
+            }
+            (FastKey::Str(_), FastKey::Int(_))
+            | (FastKey::Int(_), FastKey::Str(_))
+            | (FastKey::Tuple(_), FastKey::Str(_))
+            | (FastKey::Str(_), FastKey::Tuple(_))
+            | (FastKey::Tuple(_), FastKey::Int(_))
+            | (FastKey::Int(_), FastKey::Tuple(_)) => Some(false),
             _ => None,
         }
     }
@@ -150,7 +210,8 @@ impl FastKey {
 /// `__eq__`, user callbacks, and `__del__` NEVER run while a shard lock is held,
 /// preventing re-entrant callback deadlocks under both GIL and No-GIL.
 /// Empty shards allocate zero heap memory (`HashMap::new()`).
-#[repr(align(64))]
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), repr(align(128)))]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "arm64ec")), repr(align(64)))]
 struct Shard {
     version: AtomicU64,
     buckets: RwLock<HashMap<u64, Vec<(FastKey, StoredVal)>>>,
@@ -269,6 +330,12 @@ impl NativeConcurrentDict {
         match (a, b) {
             (FastKey::Str(x), FastKey::Str(y)) => x == y,
             (FastKey::Int(x), FastKey::Int(y)) => x == y,
+            (FastKey::Tuple(x), FastKey::Tuple(y)) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .zip(y.iter())
+                        .all(|(ex, ey)| Self::keys_same_entry(ex, ey))
+            }
             (FastKey::Py(x), FastKey::Py(y)) => x.as_ptr() == y.as_ptr(),
             _ => false,
         }
@@ -306,6 +373,7 @@ impl NativeConcurrentDict {
         self.len.load(Ordering::Acquire)
     }
 
+    #[pyo3(signature = (key, default = None))]
     pub fn get(
         &self,
         py: Python<'_>,
@@ -878,11 +946,42 @@ impl NativeConcurrentDict {
                         }
                     }
                 }
+                if guard.capacity() > 64 {
+                    guard.shrink_to(64);
+                }
                 self.len.fetch_sub(removed_count, Ordering::AcqRel);
                 shard.version.fetch_add(1, Ordering::Release);
             }
         }
         drop(drained);
+    }
+
+    pub fn __contains__(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<bool> {
+        self.contains(py, key)
+    }
+
+    pub fn __getitem__(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let sentinel = PyTuple::empty(py).into_any().unbind();
+        let sentinel_ptr = sentinel.as_ptr();
+        let res = self.get(py, key.clone(), Some(sentinel))?;
+        if res.as_ptr() == sentinel_ptr {
+            return Err(PyKeyError::new_err(key.unbind()));
+        }
+        Ok(res)
+    }
+
+    pub fn __setitem__(
+        &self,
+        py: Python<'_>,
+        key: Bound<'_, PyAny>,
+        value: Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.set(py, key, value)
+    }
+
+    pub fn __delitem__(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<()> {
+        let _ = self.pop(py, key, None, false)?;
+        Ok(())
     }
 
     /// Return a shallow Python `dict` snapshot across all shards (acquiring one shard lock at a time).

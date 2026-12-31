@@ -1,5 +1,5 @@
 """
-Targeted Regression & Concurrency Stress Tests for Atomix v5.1.0 Fixes (P0-P3).
+Targeted Regression & Concurrency Stress Tests for Atomix v5.1.1 Fixes (P0-P3).
 """
 
 import asyncio
@@ -574,5 +574,5 @@ def test_backend_info_and_core_exports() -> None:
     assert info["runtime_gil_enabled"] is expected_runtime_gil
     assert core.FastPersistentHashMap is atomix_stm.FastPersistentHashMap
     assert core.FastTransientHashMap is atomix_stm.FastTransientHashMap
-    assert atomix_stm.__version__ == "5.1.0"
-    assert core.__version__ == "5.1.0"
+    assert atomix_stm.__version__ == "5.1.1"
+    assert core.__version__ == "5.1.1"

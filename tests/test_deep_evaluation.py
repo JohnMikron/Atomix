@@ -358,7 +358,7 @@ class TestVersionCheck(unittest.TestCase):
         """Test version string."""
         import atomix_stm
 
-        self.assertEqual(atomix_stm.__version__, "5.1.0")
+        self.assertEqual(atomix_stm.__version__, "5.1.1")
 
 
 class TestBug2_VersionStampOrdering(unittest.TestCase):

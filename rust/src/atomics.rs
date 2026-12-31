@@ -2,7 +2,8 @@ use pyo3::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
-#[repr(align(64))]
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), repr(align(128)))]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "arm64ec")), repr(align(64)))]
 pub(crate) struct PaddedAtomicI64 {
     val: AtomicI64,
 }
@@ -197,7 +198,8 @@ impl NativeAtomicInt {
 
 /// Hardware-backed atomic boolean (cache-line padded).
 #[pyclass(frozen)]
-#[repr(align(64))]
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), repr(align(128)))]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "arm64ec")), repr(align(64)))]
 pub struct NativeAtomicBool {
     inner: AtomicBool,
 }

@@ -55,17 +55,27 @@ class AtomicIntHandle:
     Per-thread handle to a shared `AtomicInt` / `AtomicCounter`.
 
     In Rust mode, each thread owns its own Python wrapper around the shared
-    `Arc<AtomicI64>`, eliminating CPython `PyObject` reference-count contention
-    across 8–32+ worker threads in tight increment loops.
+    `Arc<AtomicI64>` with methods bound directly to the PyO3 C methods,
+    eliminating both CPython `PyObject` reference-count contention and Python
+    wrapper stack frames across 1–32+ worker threads.
     """
-
-    __slots__ = ("_native", "_parent")
 
     def __init__(
         self, native_handle: Optional[Any], parent: Optional["AtomicInt"]
     ) -> None:
         self._native = native_handle
         self._parent = parent
+        if native_handle is not None:
+            self.get = native_handle.get  # type: ignore[method-assign]
+            self.set = native_handle.set  # type: ignore[method-assign]
+            self.get_and_set = native_handle.get_and_set  # type: ignore[method-assign]
+            self.inc = native_handle.inc  # type: ignore[method-assign]
+            self.dec = native_handle.dec  # type: ignore[method-assign]
+            self.add_and_get = native_handle.add_and_get  # type: ignore[method-assign]
+            self.get_and_add = native_handle.get_and_add  # type: ignore[method-assign]
+            self.compare_and_swap = native_handle.compare_and_swap  # type: ignore[method-assign]
+            self.fetch_max = native_handle.fetch_max  # type: ignore[method-assign]
+            self.fetch_min = native_handle.fetch_min  # type: ignore[method-assign]
 
     def get(self) -> int:
         if self._native is not None:
@@ -140,11 +150,10 @@ class AtomicInt:
     Thread-safe 64-bit signed atomic integer.
 
     Uses hardware `AtomicI64` (`Ordering::AcqRel` / `Acquire` / `Release`) with
-    64-bit two's-complement wrapping arithmetic when the Rust backend is loaded,
-    and a per-instance `threading.Lock` fallback in pure Python.
+    64-bit two's-complement wrapping arithmetic and direct PyO3 C-method binding
+    when the Rust backend is loaded, and a per-instance `threading.Lock` fallback
+    in pure Python.
     """
-
-    __slots__ = ("_lock", "_native", "_value")
 
     def __init__(self, initial: int = 0) -> None:
         self._native: Any = (
@@ -156,6 +165,17 @@ class AtomicInt:
             None if self._native is not None else threading.Lock()
         )
         self._value = int(initial)
+        if self._native is not None:
+            self.get = self._native.get  # type: ignore[method-assign]
+            self.set = self._native.set  # type: ignore[method-assign]
+            self.get_and_set = self._native.get_and_set  # type: ignore[method-assign]
+            self.inc = self._native.inc  # type: ignore[method-assign]
+            self.dec = self._native.dec  # type: ignore[method-assign]
+            self.add_and_get = self._native.add_and_get  # type: ignore[method-assign]
+            self.get_and_add = self._native.get_and_add  # type: ignore[method-assign]
+            self.compare_and_swap = self._native.compare_and_swap  # type: ignore[method-assign]
+            self.fetch_max = self._native.fetch_max  # type: ignore[method-assign]
+            self.fetch_min = self._native.fetch_min  # type: ignore[method-assign]
 
     def handle(self) -> AtomicIntHandle:
         """Create an independent per-thread handle sharing the underlying atomic counter."""
@@ -276,16 +296,12 @@ class AtomicInt:
 class AtomicCounter(AtomicInt):
     """High-throughput atomic counter with convenience reset/increment helpers."""
 
-    __slots__ = ()
-
     def reset(self, value: int = 0) -> int:
         return self.get_and_set(value)
 
 
 class AtomicBool:
     """Thread-safe atomic boolean backed by hardware AtomicBool or lock fallback."""
-
-    __slots__ = ("_lock", "_native", "_value")
 
     def __init__(self, initial: bool = False) -> None:
         self._native: Any = (
@@ -297,6 +313,12 @@ class AtomicBool:
             None if self._native is not None else threading.Lock()
         )
         self._value = bool(initial)
+        if self._native is not None:
+            self.get = self._native.get  # type: ignore[method-assign]
+            self.set = self._native.set  # type: ignore[method-assign]
+            self.swap = self._native.swap  # type: ignore[method-assign]
+            self.compare_and_swap = self._native.compare_and_swap  # type: ignore[method-assign]
+            self.toggle = self._native.toggle  # type: ignore[method-assign]
 
     def get(self) -> bool:
         if self._native is not None:
@@ -372,15 +394,6 @@ class ConcurrentDict(MutableMapping[K, V]):
       `RuntimeError: dictionary changed size during iteration`.
     """
 
-    __slots__ = (
-        "_native",
-        "_num_shards",
-        "_shard_init_lock",
-        "_shard_mask",
-        "_shards",
-        "_size",
-    )
-
     def __init__(
         self,
         initial: Optional[Union[dict[K, V], Any]] = None,
@@ -397,6 +410,15 @@ class ConcurrentDict(MutableMapping[K, V]):
             self._shards: list[Optional[tuple[threading.RLock, dict[K, V]]]] = []
             self._shard_init_lock: Optional[threading.Lock] = None
             self._size: Optional[AtomicCounter] = None
+            # Bind hot paths directly to PyO3 C methods (zero intermediate Python frame)
+            self.get = self._native.get  # type: ignore[method-assign]
+            self.put_if_absent = self._native.put_if_absent  # type: ignore[method-assign]
+            self.compare_and_swap = self._native.compare_and_swap  # type: ignore[method-assign]
+            self.clear = self._native.clear  # type: ignore[method-assign]
+            self.snapshot = self._native.snapshot  # type: ignore[method-assign]
+            self.get_many = self._native.get_many  # type: ignore[method-assign]
+            self.put_many = self._native.put_many  # type: ignore[method-assign]
+            self.delete_many = self._native.delete_many  # type: ignore[method-assign]
         else:
             self._native = None
             self._shards = [None] * num_shards
@@ -765,17 +787,18 @@ class ConcurrentDict(MutableMapping[K, V]):
 
 
 class _LRUShard(Generic[K, V]):
-    __slots__ = ("capacity", "data", "inflight", "lock")
+    __slots__ = ("capacity", "clear_epoch", "data", "inflight", "lock")
 
     def __init__(self, capacity: int) -> None:
         self.lock = threading.Lock()
         self.capacity = capacity
+        self.clear_epoch = 0
         # key -> (value, expire_monotonic_or_none, ttl_duration_or_none)
         self.data: OrderedDict[K, tuple[V, Optional[float], Optional[float]]] = (
             OrderedDict()
         )
-        # key -> Event for singleflight coalescing in get_or_compute()
-        self.inflight: dict[K, threading.Event] = {}
+        # key -> (leader_thread_ident, Event) for singleflight coalescing in get_or_compute()
+        self.inflight: dict[K, tuple[int, threading.Event]] = {}
 
 
 class ThreadSafeLRUCache(Generic[K, V]):
@@ -787,20 +810,6 @@ class ThreadSafeLRUCache(Generic[K, V]):
       `gil_used = false`) when `atomix_stm._native` is installed.
     - Pure-Python fallback uses striped `OrderedDict` shards with identical semantics.
     """
-
-    __slots__ = (
-        "_default_ttl",
-        "_evictions",
-        "_expirations",
-        "_hits",
-        "_maxsize",
-        "_misses",
-        "_native",
-        "_policy",
-        "_shard_mask",
-        "_shards",
-        "_tti",
-    )
 
     def __init__(
         self,
@@ -836,6 +845,16 @@ class ThreadSafeLRUCache(Generic[K, V]):
             self._misses: Optional[AtomicCounter] = None
             self._evictions: Optional[AtomicCounter] = None
             self._expirations: Optional[AtomicCounter] = None
+            # Bind hot paths directly to PyO3 C methods (zero intermediate Python frame)
+            self.get = self._native.get  # type: ignore[method-assign]
+            self.put = self._native.put  # type: ignore[method-assign]
+            self.get_or_compute = self._native.get_or_compute  # type: ignore[method-assign]
+            self.delete = self._native.delete  # type: ignore[method-assign]
+            self.clear = self._native.clear  # type: ignore[method-assign]
+            self.purge_expired = self._native.purge_expired  # type: ignore[method-assign]
+            self.get_many = self._native.get_many  # type: ignore[method-assign]
+            self.put_many = self._native.put_many  # type: ignore[method-assign]
+            self.delete_many = self._native.delete_many  # type: ignore[method-assign]
             return
 
         self._native = None
@@ -940,11 +959,13 @@ class ThreadSafeLRUCache(Generic[K, V]):
         assert self._expirations is not None and self._evictions is not None
         eff_ttl = ttl if ttl is not None else self._default_ttl
         shard = self._shard_for(key)
+        cur_ident = threading.get_ident()
 
         while True:
             now = time.monotonic()
-            wait_event: Optional[threading.Event] = None
+            wait_entry: Optional[tuple[int, threading.Event]] = None
             lead_event: Optional[threading.Event] = None
+            start_clear_epoch = 0
             expired_in_check = False
 
             with shard.lock:
@@ -960,15 +981,21 @@ class ThreadSafeLRUCache(Generic[K, V]):
                     del shard.data[key]
                     expired_in_check = True
 
-                wait_event = shard.inflight.get(key)
-                if wait_event is None:
+                wait_entry = shard.inflight.get(key)
+                if wait_entry is None:
                     lead_event = threading.Event()
-                    shard.inflight[key] = lead_event
+                    start_clear_epoch = shard.clear_epoch
+                    shard.inflight[key] = (cur_ident, lead_event)
 
             if expired_in_check:
                 self._expirations.inc(1)
 
-            if wait_event is not None:
+            if wait_entry is not None:
+                leader_ident, wait_event = wait_entry
+                if leader_ident == cur_ident:
+                    raise RuntimeError(
+                        "Recursive re-entrant get_or_compute() cycle detected for the same key"
+                    )
                 wait_event.wait()
                 continue
 
@@ -981,23 +1008,24 @@ class ThreadSafeLRUCache(Generic[K, V]):
                 evicted = False
                 expired_count = 0
                 with shard.lock:
-                    if key in shard.data:
-                        shard.data[key] = (value, expires_at, eff_ttl)
-                        shard.data.move_to_end(key)
-                    else:
-                        if len(shard.data) >= shard.capacity:
-                            expired_keys = [
-                                k
-                                for k, (_, exp, _) in shard.data.items()
-                                if exp is not None and now_done >= exp
-                            ]
-                            for k in expired_keys:
-                                del shard.data[k]
-                            expired_count = len(expired_keys)
+                    if shard.clear_epoch == start_clear_epoch:
+                        if key in shard.data:
+                            shard.data[key] = (value, expires_at, eff_ttl)
+                            shard.data.move_to_end(key)
+                        else:
                             if len(shard.data) >= shard.capacity:
-                                shard.data.popitem(last=False)
-                                evicted = True
-                        shard.data[key] = (value, expires_at, eff_ttl)
+                                expired_keys = [
+                                    k
+                                    for k, (_, exp, _) in shard.data.items()
+                                    if exp is not None and now_done >= exp
+                                ]
+                                for k in expired_keys:
+                                    del shard.data[k]
+                                expired_count = len(expired_keys)
+                                if len(shard.data) >= shard.capacity:
+                                    shard.data.popitem(last=False)
+                                    evicted = True
+                            shard.data[key] = (value, expires_at, eff_ttl)
                 if expired_count:
                     self._expirations.inc(expired_count)
                 if evicted:
@@ -1005,7 +1033,8 @@ class ThreadSafeLRUCache(Generic[K, V]):
                 return value
             finally:
                 with shard.lock:
-                    if shard.inflight.get(key) is lead_event:
+                    cur_entry = shard.inflight.get(key)
+                    if cur_entry is not None and cur_entry[1] is lead_event:
                         del shard.inflight[key]
                 lead_event.set()
 
@@ -1058,6 +1087,7 @@ class ThreadSafeLRUCache(Generic[K, V]):
             return
         for shard in self._shards:
             with shard.lock:
+                shard.clear_epoch += 1
                 shard.data.clear()
 
     def purge_expired(self) -> int:
@@ -1193,11 +1223,16 @@ def lru_cache(
             policy=policy,
             tti=tti,
         )
+        _get_or_compute = (
+            cache._native.get_or_compute
+            if cache._native is not None
+            else cache.get_or_compute
+        )
 
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             key = _make_cache_key(args, kwargs, typed)
-            return cache.get_or_compute(key, lambda: func(*args, **kwargs))
+            return _get_or_compute(key, lambda: func(*args, **kwargs))
 
         def cache_info() -> Any:
             st = cache.stats()

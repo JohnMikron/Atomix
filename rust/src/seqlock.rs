@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// - Displaced `Py<PyAny>` values and Python `__eq__` calls ALWAYS execute outside
 ///   the lock to prevent re-entrant callback deadlocks.
 #[pyclass(frozen)]
-#[repr(align(64))]
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), repr(align(128)))]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "arm64ec")), repr(align(64)))]
 pub struct NativeSeqLock {
     seq: AtomicU64,
     value: RwLock<Py<PyAny>>,

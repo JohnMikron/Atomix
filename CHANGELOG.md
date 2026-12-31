@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.1.1] - 2026-12-31
+
+### Security
+- **Upgraded `pyo3` to `0.30.1` (`rust/Cargo.toml`, `rust/Cargo.lock`)**: Resolves `GHSA-36hh-v3qg-5jq4` (`CVSS 8.7 HIGH` in `pyo3 < 0.29.0`) with zero advisories verified by `cargo audit`.
+- **Added `cargo-audit` Security Gate (`.github/workflows/test.yml`)**: Pinned `rustsec/audit-check` to a 40-character commit SHA so every push and PR audits `rust/Cargo.lock`.
+
+### Performance
+- **Zero-Wrapper-Frame Direct Rust Method Binding (`atomix_stm/concurrent.py`, `rust/src/lru_cache.rs`, `rust/src/concurrent_dict.rs`)**:
+  - Added `__getitem__`, `__setitem__`, `__delitem__`, `__contains__` to `NativeLRUCache` and `NativeConcurrentDict`, and bound hot methods directly to PyO3 C methods across `ThreadSafeLRUCache`, `@lru_cache`, `ConcurrentDict`, `AtomicInt`, `AtomicIntHandle`, and `AtomicBool` when `_native` is active.
+  - **`AtomicCounter.handle()` / `AtomicCounter` (8T `3.14.5t` No-GIL)**: **`28.68M ops/s`** (**169.62x** vs `Lock + int`) and **`5.68M ops/s`** shared (**33.61x** vs `Lock + int`, **41.70x** vs Pure Python).
+  - **`ThreadSafeLRUCache` (8T `3.14.5t` No-GIL)**: `2.50M` → **`5.16M–5.59M ops/s`** (**17.97x–19.68x** vs `functools.lru_cache`, **38.51x** vs Pure Python).
+  - **`ConcurrentDict` (8T `3.14.5t` No-GIL)**: `2.64M` → **`4.88M ops/s`** (80R/20W, **29.53x** vs `Lock + dict`, **4.94x** vs bare `3.14t dict`) and `2.58M` → **`4.02M ops/s`** (50R/50W, **24.47x** vs `Lock + dict`, **5.74x** vs bare `3.14t dict`).
+- **ARM64 / Apple Silicon 128-Byte Cache-Line Padding**: Applied `#[cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), repr(align(128)))]` across all 5 Rust concurrency modules (`atomics.rs`, `clock.rs`, `concurrent_dict.rs`, `lru_cache.rs`, `seqlock.rs`) and heap shrinking on `clear()`.
+
+### Fixed
+- **`NativeLRUCache` Singleflight on Tuples & Custom Keys (`rust/src/lru_cache.rs`, `rust/src/concurrent_dict.rs`)**: Added `FastKey::Tuple(Box<[FastKey]>)` unboxing for small (`<= 8`) pure `str`/`i64` tuples and unified `FastKey::Py` singleflight with out-of-lock `__eq__` + per-shard `version: AtomicU64` validation, eliminating cache stampedes on multi-arg `@lru_cache` and custom keys while accurately accounting for slow-path expirations.
+- **Recursive Same-Key `get_or_compute()` Cycle Guard**: Recorded `leader_tid` (`ThreadId` in Rust, `threading.get_ident()` in Pure Python) on inflight gates so recursive same-thread same-key calls immediately raise `RuntimeError` instead of deadlocking, without leaking poisoned inflight state.
+- **Slow-Path Key Uniqueness & `clear_epoch` Guard**: Added per-shard `version: AtomicU64` and `clear_epoch: AtomicU64` (Rust & Pure Python) preventing duplicate keys on concurrent slow-path `put()` and preventing pre-`clear()` in-flight computations from resurrecting into a cleared cache.
+- **Per-Node Lazy `Instant::now()` TTL Check**: Checked `node.expires_at` directly inside the lock (calling `Instant::now()` lazily) to eliminate any `has_ttl` read race while keeping zero clock syscalls on no-TTL entries.
+- **`StoredVal::Float(NaN)` CAS Identity Parity (`rust/src/concurrent_dict.rs`)**: Kept `NaN` boxed as `Py<PyAny>` so `ConcurrentDict.compare_and_swap()` preserves exact Python object identity (`cur is expected`).
+- **Silent Import / Clean Exit (`atomix_stm/coordinator.py`, `atomix_stm/api.py`)**: Defaulted logger level to `logging.WARNING` (honoring `ATOMIX_LOG_LEVEL`) and prevented `_cleanup()` from instantiating `TransactionCoordinator` / spawning `STMReaper` at interpreter exit when STM was never used.
+- **Competitor Benchmark Fixes (`benchmarks/bench_competitors.py`)**: Fixed `moka_py` `.set()` call, removed list-comprehension allocation bias in counter benchmark, and added 1 warmup round + 3-round median.
+- **Hardening Regression Suite (`tests/test_v5_1_1_hardening.py`)**: Added 7 adversarial multi-threaded tests passing on both Rust and Pure-Python backends (`207/207` Rust, `206 passed / 1 skipped` Pure Python).
+
 ## [5.1.0] - 2026-12-30
 
 ### Performance Highlights (`v5.0.2` → `v5.1.0`, 8 Threads, Python 3.14.5t `GIL=False`)

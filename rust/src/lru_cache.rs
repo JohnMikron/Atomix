@@ -1,12 +1,24 @@
 use crate::concurrent_dict::{compute_py_hash, hash_to_shard, FastKey, StoredVal};
 use parking_lot::{Condvar, Mutex, RwLock};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyTuple};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+const DEFAULT_MAX_RETRIES: usize = 100_000;
+
+#[inline]
+fn backoff_spin(attempt: usize) {
+    if attempt < 8 {
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EvictionPolicy {
@@ -26,13 +38,15 @@ struct Node {
 }
 
 struct InflightGate {
+    leader_tid: ThreadId,
     done: Mutex<bool>,
     cond: Condvar,
 }
 
 impl InflightGate {
-    fn new() -> Self {
+    fn new(leader_tid: ThreadId) -> Self {
         Self {
+            leader_tid,
             done: Mutex::new(false),
             cond: Condvar::new(),
         }
@@ -87,7 +101,7 @@ impl ShardInner {
     }
 
     #[inline]
-    fn fast_find_slot(&self, h: u64, fkey: &FastKey) -> Result<Option<usize>, Vec<usize>> {
+    fn fast_find_slot(&self, h: u64, fkey: &FastKey) -> Result<Option<usize>, ()> {
         let Some(slots) = self.index.get(&h) else {
             return Ok(None);
         };
@@ -102,10 +116,51 @@ impl ShardInner {
             }
         }
         if saw_ambiguous {
-            Err(slots.clone())
+            Err(())
         } else {
             Ok(None)
         }
+    }
+
+    #[inline]
+    fn fast_find_inflight(&self, h: u64, fkey: &FastKey) -> Result<Option<Arc<InflightGate>>, ()> {
+        let Some(entries) = self.inflight.get(&h) else {
+            return Ok(None);
+        };
+        let mut saw_ambiguous = false;
+        for (k, g) in entries {
+            match k.fast_eq(fkey) {
+                Some(true) => return Ok(Some(Arc::clone(g))),
+                Some(false) => {}
+                None => saw_ambiguous = true,
+            }
+        }
+        if saw_ambiguous {
+            Err(())
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn remove_inflight_gate(
+        &mut self,
+        h: u64,
+        gate: &Arc<InflightGate>,
+        to_drop: &mut Vec<Py<PyAny>>,
+    ) -> bool {
+        if let Some(entries) = self.inflight.get_mut(&h) {
+            if let Some(pos) = entries.iter().position(|(_, g)| Arc::ptr_eq(g, gate)) {
+                let (old_k, _) = entries.swap_remove(pos);
+                if let Some(pk) = old_k.into_py_drop_safe() {
+                    to_drop.push(pk);
+                }
+                if entries.is_empty() {
+                    self.inflight.remove(&h);
+                }
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
@@ -253,13 +308,15 @@ impl ShardInner {
         value: StoredVal,
         expires_at: Option<Instant>,
         ttl_duration: Option<Duration>,
-        now: Option<Instant>,
+        has_any_ttl: bool,
+        now_opt: &mut Option<Instant>,
         to_drop: &mut Vec<Py<PyAny>>,
     ) -> (u64, bool) {
         let mut expired = 0u64;
         let mut evicted = false;
         if self.len >= self.capacity {
-            if let Some(now_t) = now {
+            if has_any_ttl {
+                let now_t = *now_opt.get_or_insert_with(Instant::now);
                 expired = self.purge_expired_locked(now_t, to_drop);
             }
             if self.len >= self.capacity {
@@ -291,8 +348,11 @@ impl ShardInner {
     }
 }
 
-#[repr(align(64))]
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), repr(align(128)))]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "arm64ec")), repr(align(64)))]
 struct CacheShard {
+    version: AtomicU64,
+    clear_epoch: AtomicU64,
     inner: RwLock<ShardInner>,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -303,7 +363,7 @@ struct CacheShard {
 enum SieveReadOutcome {
     Hit(Py<PyAny>),
     Miss,
-    Expired(usize),
+    Expired(usize, Instant),
     SlowPath,
 }
 
@@ -314,8 +374,8 @@ enum SieveReadOutcome {
 /// a shared `parking_lot::RwLock::read()` and flip `Node.visited` (`AtomicBool`)
 /// via test-and-test-and-set (`Relaxed`) — zero exclusive write-lock contention on
 /// hot keys. Per-shard cache-line-aligned counters eliminate global telemetry
-/// cache-line ping-pong, and `has_ttl` avoids `Instant::now()` syscalls when no
-/// TTL entries exist.
+/// cache-line ping-pong, and per-node lazy `Instant::now()` avoids OS clock
+/// syscalls whenever an entry has no TTL.
 #[pyclass(frozen)]
 pub struct NativeLRUCache {
     maxsize: usize,
@@ -328,20 +388,14 @@ pub struct NativeLRUCache {
     shard_mask: usize,
 }
 
+type SlowSlotCandidates = Vec<(usize, FastKey)>;
+type SlowInflightCandidates = Vec<(FastKey, Arc<InflightGate>)>;
+
 impl NativeLRUCache {
     #[inline]
-    fn maybe_now(&self) -> Option<Instant> {
-        if self.has_ttl.load(Ordering::Relaxed) {
-            Some(Instant::now())
-        } else {
-            None
-        }
-    }
-
-    #[inline]
     fn mark_has_ttl(&self, eff_ttl: Option<Duration>) {
-        if eff_ttl.is_some() && !self.has_ttl.load(Ordering::Relaxed) {
-            self.has_ttl.store(true, Ordering::Relaxed);
+        if eff_ttl.is_some() && !self.has_ttl.load(Ordering::Acquire) {
+            self.has_ttl.store(true, Ordering::Release);
         }
     }
 
@@ -357,35 +411,86 @@ impl NativeLRUCache {
         }
     }
 
-    fn resolve_slow_slot(
-        &self,
+    fn snapshot_slow_candidates(
         py: Python<'_>,
         shard: &CacheShard,
         h: u64,
-        key: &Bound<'_, PyAny>,
-    ) -> PyResult<Option<(usize, FastKey)>> {
-        let candidates: Vec<(usize, FastKey)> = {
-            let guard = shard.inner.read();
-            match guard.index.get(&h) {
-                Some(slots) => slots
-                    .iter()
-                    .filter_map(|&s| {
-                        guard.nodes[s]
-                            .as_ref()
-                            .map(|n| (s, n.key.clone_with_py(py)))
-                    })
-                    .collect(),
-                None => Vec::new(),
-            }
+    ) -> (u64, Vec<(usize, FastKey)>) {
+        let guard = shard.inner.read();
+        let ver = shard.version.load(Ordering::Acquire);
+        let candidates = match guard.index.get(&h) {
+            Some(slots) => slots
+                .iter()
+                .filter_map(|&s| {
+                    guard.nodes[s]
+                        .as_ref()
+                        .map(|n| (s, n.key.clone_with_py(py)))
+                })
+                .collect(),
+            None => Vec::new(),
         };
+        (ver, candidates)
+    }
+
+    fn snapshot_slow_with_inflight(
+        py: Python<'_>,
+        shard: &CacheShard,
+        h: u64,
+    ) -> (u64, SlowSlotCandidates, SlowInflightCandidates) {
+        let guard = shard.inner.read();
+        let ver = shard.version.load(Ordering::Acquire);
+        let slots = match guard.index.get(&h) {
+            Some(vec) => vec
+                .iter()
+                .filter_map(|&s| {
+                    guard.nodes[s]
+                        .as_ref()
+                        .map(|n| (s, n.key.clone_with_py(py)))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let inflight = match guard.inflight.get(&h) {
+            Some(vec) => vec
+                .iter()
+                .map(|(k, g)| (k.clone_with_py(py), Arc::clone(g)))
+                .collect(),
+            None => Vec::new(),
+        };
+        (ver, slots, inflight)
+    }
+
+    fn match_py_key_in_slots(
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        candidates: &[(usize, FastKey)],
+    ) -> PyResult<Option<(usize, FastKey)>> {
         let target_ptr = key.as_ptr();
         for (slot, ck) in candidates {
-            let is_eq = match &ck {
+            let is_eq = match ck {
                 FastKey::Py(obj) => obj.as_ptr() == target_ptr || obj.bind(py).eq(key)?,
                 _ => ck.to_py(py).bind(py).eq(key)?,
             };
             if is_eq {
-                return Ok(Some((slot, ck)));
+                return Ok(Some((*slot, ck.clone_with_py(py))));
+            }
+        }
+        Ok(None)
+    }
+
+    fn match_py_key_in_inflight(
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        candidates: &[(FastKey, Arc<InflightGate>)],
+    ) -> PyResult<Option<Arc<InflightGate>>> {
+        let target_ptr = key.as_ptr();
+        for (ck, g) in candidates {
+            let is_eq = match ck {
+                FastKey::Py(obj) => obj.as_ptr() == target_ptr || obj.bind(py).eq(key)?,
+                _ => ck.to_py(py).bind(py).eq(key)?,
+            };
+            if is_eq {
+                return Ok(Some(Arc::clone(g)));
             }
         }
         Ok(None)
@@ -395,6 +500,12 @@ impl NativeLRUCache {
         match (slot_key, expected) {
             (FastKey::Str(a), FastKey::Str(b)) => a == b,
             (FastKey::Int(a), FastKey::Int(b)) => a == b,
+            (FastKey::Tuple(a), FastKey::Tuple(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| Self::key_matches_slot(x, y))
+            }
             (FastKey::Py(a), FastKey::Py(b)) => a.as_ptr() == b.as_ptr(),
             _ => false,
         }
@@ -413,10 +524,14 @@ impl NativeLRUCache {
         let mut to_drop: Vec<Py<PyAny>> = Vec::new();
         let removed = {
             let mut guard = shard.inner.write();
-            if guard.nodes.get(slot).and_then(|o| o.as_ref()).is_some_and(|n| {
-                n.expires_at.is_some_and(|exp| now >= exp)
-            }) {
+            if guard
+                .nodes
+                .get(slot)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|n| n.expires_at.is_some_and(|exp| now >= exp))
+            {
                 guard.remove_slot(slot, &mut to_drop);
+                shard.version.fetch_add(1, Ordering::Release);
                 true
             } else {
                 false
@@ -427,6 +542,104 @@ impl NativeLRUCache {
             shard.expirations.fetch_add(1, Ordering::Relaxed);
         }
         removed
+    }
+
+    /// Optimistic `snap_ver` slow-path upsert guaranteeing strict key uniqueness.
+    #[allow(clippy::too_many_arguments)]
+    fn put_slow_optimistic(
+        &self,
+        py: Python<'_>,
+        shard: &CacheShard,
+        h: u64,
+        key: &Bound<'_, PyAny>,
+        fkey: &FastKey,
+        sval: &StoredVal,
+        expires_at: Option<Instant>,
+        eff_ttl: Option<Duration>,
+        now_opt: &mut Option<Instant>,
+    ) -> PyResult<()> {
+        let has_any_ttl = self.has_ttl.load(Ordering::Acquire);
+        for attempt in 0..DEFAULT_MAX_RETRIES {
+            let (snap_ver, candidates) = Self::snapshot_slow_candidates(py, shard, h);
+            let matched = Self::match_py_key_in_slots(py, key, &candidates)?;
+
+            let mut to_drop: Vec<Py<PyAny>> = Vec::new();
+            let outcome = {
+                let mut guard = shard.inner.write();
+                if shard.version.load(Ordering::Acquire) != snap_ver {
+                    None
+                } else {
+                    let res = if let Some((slot, ref expected_k)) = matched {
+                        if let Some(ref mut n) = guard.nodes[slot] {
+                            if Self::key_matches_slot(&n.key, expected_k) {
+                                if let Some(pv) =
+                                    std::mem::replace(&mut n.value, sval.clone_with_py(py))
+                                        .into_py_drop_safe()
+                                {
+                                    to_drop.push(pv);
+                                }
+                                n.expires_at = expires_at;
+                                n.ttl_duration = eff_ttl;
+                                n.visited.store(true, Ordering::Relaxed);
+                                if guard.policy == EvictionPolicy::Lru {
+                                    guard.move_to_front(slot);
+                                }
+                                (0u64, false)
+                            } else {
+                                guard.insert_new(
+                                    h,
+                                    fkey.clone_with_py(py),
+                                    sval.clone_with_py(py),
+                                    expires_at,
+                                    eff_ttl,
+                                    has_any_ttl,
+                                    now_opt,
+                                    &mut to_drop,
+                                )
+                            }
+                        } else {
+                            guard.insert_new(
+                                h,
+                                fkey.clone_with_py(py),
+                                sval.clone_with_py(py),
+                                expires_at,
+                                eff_ttl,
+                                has_any_ttl,
+                                now_opt,
+                                &mut to_drop,
+                            )
+                        }
+                    } else {
+                        guard.insert_new(
+                            h,
+                            fkey.clone_with_py(py),
+                            sval.clone_with_py(py),
+                            expires_at,
+                            eff_ttl,
+                            has_any_ttl,
+                            now_opt,
+                            &mut to_drop,
+                        )
+                    };
+                    shard.version.fetch_add(1, Ordering::Release);
+                    Some(res)
+                }
+            };
+            drop(to_drop);
+            if let Some((expired, evicted)) = outcome {
+                if expired > 0 {
+                    shard.expirations.fetch_add(expired, Ordering::Relaxed);
+                }
+                if evicted {
+                    shard.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
+            backoff_spin(attempt);
+        }
+        Err(PyRuntimeError::new_err(
+            "NativeLRUCache.put() exceeded max retries under extreme contention",
+        ))
     }
 }
 
@@ -453,11 +666,7 @@ impl NativeLRUCache {
         let (eviction_policy, policy_name) = match policy.to_ascii_lowercase().as_str() {
             "sieve" => (EvictionPolicy::Sieve, "sieve"),
             "lru" => (EvictionPolicy::Lru, "lru"),
-            _ => {
-                return Err(PyValueError::new_err(
-                    "policy must be 'sieve' or 'lru'",
-                ))
-            }
+            _ => return Err(PyValueError::new_err("policy must be 'sieve' or 'lru'")),
         };
 
         let mut eff_shards = 1usize;
@@ -471,6 +680,8 @@ impl NativeLRUCache {
         for i in 0..eff_shards {
             let cap = base_cap + usize::from(i < rem);
             shards.push(CacheShard {
+                version: AtomicU64::new(0),
+                clear_epoch: AtomicU64::new(0),
                 inner: RwLock::new(ShardInner::new(cap, eviction_policy, tti)),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
@@ -501,18 +712,19 @@ impl NativeLRUCache {
         let h = compute_py_hash(&key)?;
         let fkey = FastKey::from_bound(&key);
         let shard = &self.shards[hash_to_shard(h, self.shard_mask)];
-        let now = self.maybe_now();
+        let mut now_opt: Option<Instant> = None;
 
-        // Fast shared-read-lock SIEVE path (zero exclusive write lock, TTAS visited bit).
+        // Fast shared-read-lock SIEVE path (zero exclusive write lock, lazy per-node Instant::now).
         if self.can_use_shared_read() {
             let outcome = {
                 let guard = shard.inner.read();
                 match guard.fast_find_slot(h, &fkey) {
                     Ok(Some(slot)) => {
                         let node = guard.nodes[slot].as_ref().expect("valid");
-                        if let Some(now_t) = now {
-                            if node.expires_at.is_some_and(|exp| now_t >= exp) {
-                                SieveReadOutcome::Expired(slot)
+                        if let Some(exp) = node.expires_at {
+                            let now_t = *now_opt.get_or_insert_with(Instant::now);
+                            if now_t >= exp {
+                                SieveReadOutcome::Expired(slot, now_t)
                             } else {
                                 Self::mark_visited_ttas(node);
                                 SieveReadOutcome::Hit(node.value.to_py(py))
@@ -523,7 +735,7 @@ impl NativeLRUCache {
                         }
                     }
                     Ok(None) => SieveReadOutcome::Miss,
-                    Err(_) => SieveReadOutcome::SlowPath,
+                    Err(()) => SieveReadOutcome::SlowPath,
                 }
             };
             match outcome {
@@ -535,10 +747,8 @@ impl NativeLRUCache {
                     shard.misses.fetch_add(1, Ordering::Relaxed);
                     return Ok(default.unwrap_or_else(|| py.None()));
                 }
-                SieveReadOutcome::Expired(slot) => {
-                    if let Some(now_t) = now {
-                        self.expire_slot_write(shard, slot, now_t);
-                    }
+                SieveReadOutcome::Expired(slot, now_t) => {
+                    self.expire_slot_write(shard, slot, now_t);
                     shard.misses.fetch_add(1, Ordering::Relaxed);
                     return Ok(default.unwrap_or_else(|| py.None()));
                 }
@@ -551,14 +761,16 @@ impl NativeLRUCache {
                 let mut guard = shard.inner.write();
                 match guard.fast_find_slot(h, &fkey) {
                     Ok(Some(slot)) => {
-                        let is_expired = now.is_some_and(|now_t| {
-                            guard.nodes[slot]
-                                .as_ref()
-                                .and_then(|n| n.expires_at)
-                                .is_some_and(|exp| now_t >= exp)
-                        });
+                        let exp_opt = guard.nodes[slot].as_ref().and_then(|n| n.expires_at);
+                        let is_expired = if let Some(exp) = exp_opt {
+                            let now_t = *now_opt.get_or_insert_with(Instant::now);
+                            now_t >= exp
+                        } else {
+                            false
+                        };
                         if is_expired {
                             guard.remove_slot(slot, &mut to_drop);
+                            shard.version.fetch_add(1, Ordering::Release);
                             Some(Err(true))
                         } else {
                             let tti = guard.tti_enabled;
@@ -566,7 +778,8 @@ impl NativeLRUCache {
                                 let n = guard.nodes[slot].as_mut().expect("valid");
                                 Self::mark_visited_ttas(n);
                                 if tti {
-                                    if let (Some(dur), Some(now_t)) = (n.ttl_duration, now) {
+                                    if let Some(dur) = n.ttl_duration {
+                                        let now_t = *now_opt.get_or_insert_with(Instant::now);
                                         n.expires_at = Some(now_t + dur);
                                     }
                                 }
@@ -579,7 +792,7 @@ impl NativeLRUCache {
                         }
                     }
                     Ok(None) => Some(Err(false)),
-                    Err(_) => None,
+                    Err(()) => None,
                 }
             };
             drop(to_drop);
@@ -602,7 +815,8 @@ impl NativeLRUCache {
         }
 
         // Slow path for non-primitive keys: evaluate Python `__eq__` outside lock.
-        let matched = self.resolve_slow_slot(py, shard, h, &key)?;
+        let (_, candidates) = Self::snapshot_slow_candidates(py, shard, h);
+        let matched = Self::match_py_key_in_slots(py, &key, &candidates)?;
         let Some((slot, expected_k)) = matched else {
             shard.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(default.unwrap_or_else(|| py.None()));
@@ -611,10 +825,16 @@ impl NativeLRUCache {
         if self.can_use_shared_read() {
             let outcome = {
                 let guard = shard.inner.read();
-                if let Some(ref node) = guard.nodes[slot] {
+                if let Some(node) = guard.nodes.get(slot).and_then(|o| o.as_ref()) {
                     if Self::key_matches_slot(&node.key, &expected_k) {
-                        if now.is_some_and(|now_t| node.expires_at.is_some_and(|exp| now_t >= exp)) {
-                            SieveReadOutcome::Expired(slot)
+                        if let Some(exp) = node.expires_at {
+                            let now_t = *now_opt.get_or_insert_with(Instant::now);
+                            if now_t >= exp {
+                                SieveReadOutcome::Expired(slot, now_t)
+                            } else {
+                                Self::mark_visited_ttas(node);
+                                SieveReadOutcome::Hit(node.value.to_py(py))
+                            }
                         } else {
                             Self::mark_visited_ttas(node);
                             SieveReadOutcome::Hit(node.value.to_py(py))
@@ -631,10 +851,8 @@ impl NativeLRUCache {
                     shard.hits.fetch_add(1, Ordering::Relaxed);
                     Ok(v)
                 }
-                SieveReadOutcome::Expired(s) => {
-                    if let Some(now_t) = now {
-                        self.expire_slot_write(shard, s, now_t);
-                    }
+                SieveReadOutcome::Expired(s, now_t) => {
+                    self.expire_slot_write(shard, s, now_t);
                     shard.misses.fetch_add(1, Ordering::Relaxed);
                     Ok(default.unwrap_or_else(|| py.None()))
                 }
@@ -648,10 +866,17 @@ impl NativeLRUCache {
         let mut to_drop2: Vec<Py<PyAny>> = Vec::new();
         let slow_res = {
             let mut guard = shard.inner.write();
-            if let Some(ref node) = guard.nodes[slot] {
+            if let Some(node) = guard.nodes.get(slot).and_then(|o| o.as_ref()) {
                 if Self::key_matches_slot(&node.key, &expected_k) {
-                    if now.is_some_and(|now_t| node.expires_at.is_some_and(|exp| now_t >= exp)) {
+                    let is_expired = if let Some(exp) = node.expires_at {
+                        let now_t = *now_opt.get_or_insert_with(Instant::now);
+                        now_t >= exp
+                    } else {
+                        false
+                    };
+                    if is_expired {
                         guard.remove_slot(slot, &mut to_drop2);
+                        shard.version.fetch_add(1, Ordering::Release);
                         Err(true)
                     } else {
                         let tti = guard.tti_enabled;
@@ -659,7 +884,8 @@ impl NativeLRUCache {
                             let n = guard.nodes[slot].as_mut().expect("valid");
                             Self::mark_visited_ttas(n);
                             if tti {
-                                if let (Some(dur), Some(now_t)) = (n.ttl_duration, now) {
+                                if let Some(dur) = n.ttl_duration {
+                                    let now_t = *now_opt.get_or_insert_with(Instant::now);
                                     n.expires_at = Some(now_t + dur);
                                 }
                             }
@@ -711,8 +937,9 @@ impl NativeLRUCache {
         let fkey = FastKey::from_bound(&key);
         let sval = StoredVal::from_bound(&value);
         let shard = &self.shards[hash_to_shard(h, self.shard_mask)];
-        let now = self.maybe_now();
-        let expires_at = eff_ttl.and_then(|d| now.map(|t| t + d));
+        let mut now_opt: Option<Instant> = eff_ttl.map(|_| Instant::now());
+        let expires_at = eff_ttl.and_then(|d| now_opt.map(|t| t + d));
+        let has_any_ttl = self.has_ttl.load(Ordering::Acquire);
         let mut to_drop: Vec<Py<PyAny>> = Vec::new();
 
         let fast_done = {
@@ -720,7 +947,10 @@ impl NativeLRUCache {
             match guard.fast_find_slot(h, &fkey) {
                 Ok(Some(slot)) => {
                     if let Some(ref mut n) = guard.nodes[slot] {
-                        if let Some(pv) = std::mem::replace(&mut n.value, sval).into_py_drop_safe() {
+                        if let Some(pv) =
+                            std::mem::replace(&mut n.value, sval.clone_with_py(py))
+                                .into_py_drop_safe()
+                        {
                             to_drop.push(pv);
                         }
                         n.expires_at = expires_at;
@@ -730,18 +960,24 @@ impl NativeLRUCache {
                     if guard.policy == EvictionPolicy::Lru {
                         guard.move_to_front(slot);
                     }
+                    shard.version.fetch_add(1, Ordering::Release);
                     Some((0u64, false))
                 }
-                Ok(None) => Some(guard.insert_new(
-                    h,
-                    fkey,
-                    sval,
-                    expires_at,
-                    eff_ttl,
-                    now,
-                    &mut to_drop,
-                )),
-                Err(_) => None,
+                Ok(None) => {
+                    let res = guard.insert_new(
+                        h,
+                        fkey.clone_with_py(py),
+                        sval.clone_with_py(py),
+                        expires_at,
+                        eff_ttl,
+                        has_any_ttl,
+                        &mut now_opt,
+                        &mut to_drop,
+                    );
+                    shard.version.fetch_add(1, Ordering::Release);
+                    Some(res)
+                }
+                Err(()) => None,
             }
         };
         drop(to_drop);
@@ -756,73 +992,27 @@ impl NativeLRUCache {
             return Ok(());
         }
 
-        // Slow path for non-primitive keys
-        let matched = self.resolve_slow_slot(py, shard, h, &key)?;
-        let mut to_drop2: Vec<Py<PyAny>> = Vec::new();
-        let (expired, evicted) = {
-            let mut guard = shard.inner.write();
-            if let Some((slot, ref expected_k)) = matched {
-                if let Some(ref mut n) = guard.nodes[slot] {
-                    if Self::key_matches_slot(&n.key, expected_k) {
-                        if let Some(pv) =
-                            std::mem::replace(&mut n.value, StoredVal::from_bound(&value))
-                                .into_py_drop_safe()
-                        {
-                            to_drop2.push(pv);
-                        }
-                        n.expires_at = expires_at;
-                        n.ttl_duration = eff_ttl;
-                        n.visited.store(true, Ordering::Relaxed);
-                        if guard.policy == EvictionPolicy::Lru {
-                            guard.move_to_front(slot);
-                        }
-                        (0u64, false)
-                    } else {
-                        guard.insert_new(
-                            h,
-                            FastKey::from_bound(&key),
-                            StoredVal::from_bound(&value),
-                            expires_at,
-                            eff_ttl,
-                            now,
-                            &mut to_drop2,
-                        )
-                    }
-                } else {
-                    guard.insert_new(
-                        h,
-                        FastKey::from_bound(&key),
-                        StoredVal::from_bound(&value),
-                        expires_at,
-                        eff_ttl,
-                        now,
-                        &mut to_drop2,
-                    )
-                }
-            } else {
-                guard.insert_new(
-                    h,
-                    FastKey::from_bound(&key),
-                    StoredVal::from_bound(&value),
-                    expires_at,
-                    eff_ttl,
-                    now,
-                    &mut to_drop2,
-                )
-            }
-        };
-        drop(to_drop2);
-        if expired > 0 {
-            shard.expirations.fetch_add(expired, Ordering::Relaxed);
-        }
-        if evicted {
-            shard.evictions.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
+        // Slow path for non-primitive keys: optimistic snap_ver loop guaranteeing uniqueness.
+        self.put_slow_optimistic(
+            py,
+            shard,
+            h,
+            &key,
+            &fkey,
+            &sval,
+            expires_at,
+            eff_ttl,
+            &mut now_opt,
+        )
     }
 
     /// Lookup `key`; on miss coalesce concurrent callers (singleflight) so
-    /// `factory()` executes strictly once outside ALL Rust locks.
+    /// `factory()` executes strictly once outside ALL Rust locks — for both
+    /// primitive/tuple fast keys AND arbitrary `FastKey::Py` keys.
+    ///
+    /// Detects recursive same-thread same-key cycles and raises `RuntimeError`
+    /// immediately rather than deadlocking, and honors concurrent `clear()`
+    /// via per-shard `clear_epoch`.
     #[pyo3(signature = (key, factory, ttl = None))]
     pub fn get_or_compute(
         &self,
@@ -839,20 +1029,24 @@ impl NativeLRUCache {
         let h = compute_py_hash(&key)?;
         let fkey = FastKey::from_bound(&key);
         let shard = &self.shards[hash_to_shard(h, self.shard_mask)];
+        let cur_tid = std::thread::current().id();
 
         loop {
-            let now = self.maybe_now();
+            let mut now_opt: Option<Instant> = None;
 
-            // Shared-read-lock fast hit probe for SIEVE (no write lock on hot hits!).
+            // 1. Shared-read-lock fast hit probe for SIEVE (no write lock on hot hits!).
             if self.can_use_shared_read() {
                 let hit_val = {
                     let guard = shard.inner.read();
                     match guard.fast_find_slot(h, &fkey) {
                         Ok(Some(slot)) => {
                             let node = guard.nodes[slot].as_ref().expect("valid");
-                            let is_exp = now.is_some_and(|now_t| {
-                                node.expires_at.is_some_and(|exp| now_t >= exp)
-                            });
+                            let is_exp = if let Some(exp) = node.expires_at {
+                                let now_t = *now_opt.get_or_insert_with(Instant::now);
+                                now_t >= exp
+                            } else {
+                                false
+                            };
                             if !is_exp {
                                 Self::mark_visited_ttas(node);
                                 Some(node.value.to_py(py))
@@ -869,9 +1063,10 @@ impl NativeLRUCache {
                 }
             }
 
+            // 2. Fast-key write-lock probe + singleflight gate registration.
             let mut to_drop: Vec<Py<PyAny>> = Vec::new();
             let mut wait_gate: Option<Arc<InflightGate>> = None;
-            let mut lead_gate: Option<Arc<InflightGate>> = None;
+            let mut lead_gate: Option<(Arc<InflightGate>, u64)> = None;
             let mut expired_in_check = false;
             let mut hit_val: Option<Py<PyAny>> = None;
             let mut needs_slow = false;
@@ -880,14 +1075,16 @@ impl NativeLRUCache {
                 let mut guard = shard.inner.write();
                 match guard.fast_find_slot(h, &fkey) {
                     Ok(Some(slot)) => {
-                        let is_exp = now.is_some_and(|now_t| {
-                            guard.nodes[slot]
-                                .as_ref()
-                                .and_then(|n| n.expires_at)
-                                .is_some_and(|exp| now_t >= exp)
-                        });
+                        let exp_opt = guard.nodes[slot].as_ref().and_then(|n| n.expires_at);
+                        let is_exp = if let Some(exp) = exp_opt {
+                            let now_t = *now_opt.get_or_insert_with(Instant::now);
+                            now_t >= exp
+                        } else {
+                            false
+                        };
                         if is_exp {
                             guard.remove_slot(slot, &mut to_drop);
+                            shard.version.fetch_add(1, Ordering::Release);
                             expired_in_check = true;
                         } else {
                             let tti = guard.tti_enabled;
@@ -895,7 +1092,8 @@ impl NativeLRUCache {
                                 let n = guard.nodes[slot].as_mut().expect("valid");
                                 Self::mark_visited_ttas(n);
                                 if tti {
-                                    if let (Some(dur), Some(now_t)) = (n.ttl_duration, now) {
+                                    if let Some(dur) = n.ttl_duration {
+                                        let now_t = *now_opt.get_or_insert_with(Instant::now);
                                         n.expires_at = Some(now_t + dur);
                                     }
                                 }
@@ -908,32 +1106,30 @@ impl NativeLRUCache {
                         }
                     }
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(()) => {
                         needs_slow = true;
                     }
                 }
 
                 if hit_val.is_none() && !needs_slow {
-                    // Check inflight singleflight map for this key
-                    let existing_gate = guard.inflight.get(&h).and_then(|entries| {
-                        entries.iter().find_map(|(k, g)| {
-                            if k.fast_eq(&fkey) == Some(true) {
-                                Some(Arc::clone(g))
-                            } else {
-                                None
-                            }
-                        })
-                    });
-                    if let Some(g) = existing_gate {
-                        wait_gate = Some(g);
-                    } else {
-                        let g = Arc::new(InflightGate::new());
-                        guard
-                            .inflight
-                            .entry(h)
-                            .or_default()
-                            .push((fkey.clone_with_py(py), Arc::clone(&g)));
-                        lead_gate = Some(g);
+                    match guard.fast_find_inflight(h, &fkey) {
+                        Ok(Some(g)) => {
+                            wait_gate = Some(g);
+                        }
+                        Ok(None) => {
+                            let epoch = shard.clear_epoch.load(Ordering::Acquire);
+                            let g = Arc::new(InflightGate::new(cur_tid));
+                            guard
+                                .inflight
+                                .entry(h)
+                                .or_default()
+                                .push((fkey.clone_with_py(py), Arc::clone(&g)));
+                            shard.version.fetch_add(1, Ordering::Release);
+                            lead_gate = Some((g, epoch));
+                        }
+                        Err(()) => {
+                            needs_slow = true;
+                        }
                     }
                 }
             }
@@ -947,52 +1143,126 @@ impl NativeLRUCache {
                 return Ok(v);
             }
 
+            // 3. Unified slow-path singleflight for `FastKey::Py` (out-of-lock `__eq__` + `snap_ver`).
             if needs_slow {
-                if let Some((slot, expected_k)) = self.resolve_slow_slot(py, shard, h, &key)? {
-                    let mut td = Vec::new();
-                    let found = {
+                let mut slow_resolved = false;
+                for attempt in 0..DEFAULT_MAX_RETRIES {
+                    let (snap_ver, slot_cands, inflight_cands) =
+                        Self::snapshot_slow_with_inflight(py, shard, h);
+                    let matched_slot = Self::match_py_key_in_slots(py, &key, &slot_cands)?;
+                    let matched_inflight = if matched_slot.is_none() {
+                        Self::match_py_key_in_inflight(py, &key, &inflight_cands)?
+                    } else {
+                        None
+                    };
+
+                    let mut td: Vec<Py<PyAny>> = Vec::new();
+                    let mut slow_hit: Option<Py<PyAny>> = None;
+                    let mut slow_exp = false;
+                    let mut slow_wait: Option<Arc<InflightGate>> = None;
+                    let mut slow_lead: Option<(Arc<InflightGate>, u64)> = None;
+
+                    let committed = {
                         let mut guard = shard.inner.write();
-                        if let Some(ref mut n) = guard.nodes[slot] {
-                            if Self::key_matches_slot(&n.key, &expected_k) {
-                                if now.is_some_and(|now_t| {
-                                    n.expires_at.is_some_and(|exp| now_t >= exp)
-                                }) {
-                                    guard.remove_slot(slot, &mut td);
-                                    None
-                                } else {
-                                    Self::mark_visited_ttas(n);
-                                    let v = n.value.to_py(py);
-                                    if guard.policy == EvictionPolicy::Lru {
-                                        guard.move_to_front(slot);
-                                    }
-                                    Some(v)
-                                }
-                            } else {
-                                None
-                            }
+                        if shard.version.load(Ordering::Acquire) != snap_ver {
+                            false
                         } else {
-                            None
+                            let mut handled_slot = false;
+                            if let Some((slot, ref expected_k)) = matched_slot {
+                                if let Some(node) =
+                                    guard.nodes.get(slot).and_then(|o| o.as_ref())
+                                {
+                                    if Self::key_matches_slot(&node.key, expected_k) {
+                                        let is_exp = if let Some(exp) = node.expires_at {
+                                            let now_t = *now_opt.get_or_insert_with(Instant::now);
+                                            now_t >= exp
+                                        } else {
+                                            false
+                                        };
+                                        if is_exp {
+                                            guard.remove_slot(slot, &mut td);
+                                            shard.version.fetch_add(1, Ordering::Release);
+                                            slow_exp = true;
+                                            // Fall through below to register/join inflight gate.
+                                        } else {
+                                            let tti = guard.tti_enabled;
+                                            let val_py = {
+                                                let n = guard.nodes[slot].as_mut().expect("valid");
+                                                Self::mark_visited_ttas(n);
+                                                if tti {
+                                                    if let Some(dur) = n.ttl_duration {
+                                                        let now_t = *now_opt
+                                                            .get_or_insert_with(Instant::now);
+                                                        n.expires_at = Some(now_t + dur);
+                                                    }
+                                                }
+                                                n.value.to_py(py)
+                                            };
+                                            if guard.policy == EvictionPolicy::Lru {
+                                                guard.move_to_front(slot);
+                                            }
+                                            slow_hit = Some(val_py);
+                                            handled_slot = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !handled_slot {
+                                if let Some(g) = matched_inflight {
+                                    slow_wait = Some(g);
+                                } else {
+                                    let epoch = shard.clear_epoch.load(Ordering::Acquire);
+                                    let g = Arc::new(InflightGate::new(cur_tid));
+                                    guard
+                                        .inflight
+                                        .entry(h)
+                                        .or_default()
+                                        .push((fkey.clone_with_py(py), Arc::clone(&g)));
+                                    shard.version.fetch_add(1, Ordering::Release);
+                                    slow_lead = Some((g, epoch));
+                                }
+                            }
+                            true
                         }
                     };
                     drop(td);
-                    if let Some(v) = found {
+
+                    if !committed {
+                        backoff_spin(attempt);
+                        continue;
+                    }
+                    if slow_exp {
+                        shard.expirations.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(v) = slow_hit {
                         shard.hits.fetch_add(1, Ordering::Relaxed);
                         return Ok(v);
                     }
+                    wait_gate = slow_wait;
+                    lead_gate = slow_lead;
+                    slow_resolved = true;
+                    break;
                 }
-                shard.misses.fetch_add(1, Ordering::Relaxed);
-                let computed = factory.call0()?;
-                self.put(py, key, computed.clone(), ttl)?;
-                return Ok(computed.unbind());
+                if !slow_resolved {
+                    return Err(PyRuntimeError::new_err(
+                        "NativeLRUCache.get_or_compute() exceeded max retries under extreme contention",
+                    ));
+                }
             }
 
             if let Some(gate) = wait_gate {
+                if gate.leader_tid == cur_tid {
+                    return Err(PyRuntimeError::new_err(
+                        "Recursive re-entrant get_or_compute() cycle detected for the same key",
+                    ));
+                }
                 // Detach from Python runtime while waiting so GIL-enabled builds never deadlock.
                 py.detach(|| gate.wait());
                 continue;
             }
 
-            let gate = lead_gate.expect("lead gate");
+            let (gate, start_clear_epoch) = lead_gate.expect("lead gate");
             shard.misses.fetch_add(1, Ordering::Relaxed);
 
             // Execute Python factory strictly outside ALL Rust locks.
@@ -1001,76 +1271,87 @@ impl NativeLRUCache {
             let mut cleanup_drop: Vec<Py<PyAny>> = Vec::new();
             let mut expired_c = 0u64;
             let mut evicted_c = false;
+            let mut needs_slow_upsert: Option<(StoredVal, Option<Instant>, Option<Instant>)> = None;
 
             let final_res: PyResult<Py<PyAny>> = match factory_result {
                 Ok(val_bound) => {
-                    let now_done = self.maybe_now();
+                    let mut now_done: Option<Instant> = eff_ttl.map(|_| Instant::now());
                     let exp_at = eff_ttl.and_then(|d| now_done.map(|t| t + d));
                     let sval = StoredVal::from_bound(&val_bound);
-                    let mut guard = shard.inner.write();
-                    match guard.fast_find_slot(h, &fkey) {
-                        Ok(Some(slot)) => {
-                            if let Some(ref mut n) = guard.nodes[slot] {
-                                if let Some(pv) =
-                                    std::mem::replace(&mut n.value, sval).into_py_drop_safe()
-                                {
-                                    cleanup_drop.push(pv);
+                    let has_any_ttl = self.has_ttl.load(Ordering::Acquire);
+
+                    {
+                        let mut guard = shard.inner.write();
+                        let cleared =
+                            shard.clear_epoch.load(Ordering::Acquire) != start_clear_epoch;
+                        guard.remove_inflight_gate(h, &gate, &mut cleanup_drop);
+                        if !cleared {
+                            match guard.fast_find_slot(h, &fkey) {
+                                Ok(Some(slot)) => {
+                                    if let Some(ref mut n) = guard.nodes[slot] {
+                                        if let Some(pv) =
+                                            std::mem::replace(&mut n.value, sval)
+                                                .into_py_drop_safe()
+                                        {
+                                            cleanup_drop.push(pv);
+                                        }
+                                        n.expires_at = exp_at;
+                                        n.ttl_duration = eff_ttl;
+                                        n.visited.store(true, Ordering::Relaxed);
+                                    }
+                                    if guard.policy == EvictionPolicy::Lru {
+                                        guard.move_to_front(slot);
+                                    }
                                 }
-                                n.expires_at = exp_at;
-                                n.ttl_duration = eff_ttl;
-                                n.visited.store(true, Ordering::Relaxed);
-                            }
-                            if guard.policy == EvictionPolicy::Lru {
-                                guard.move_to_front(slot);
-                            }
-                        }
-                        _ => {
-                            let (ex, ev) = guard.insert_new(
-                                h,
-                                fkey.clone_with_py(py),
-                                sval,
-                                exp_at,
-                                eff_ttl,
-                                now_done,
-                                &mut cleanup_drop,
-                            );
-                            expired_c = ex;
-                            evicted_c = ev;
-                        }
-                    }
-                    if let Some(entries) = guard.inflight.get_mut(&h) {
-                        if let Some(pos) =
-                            entries.iter().position(|(_, g)| Arc::ptr_eq(g, &gate))
-                        {
-                            let (old_k, _) = entries.swap_remove(pos);
-                            if let Some(pk) = old_k.into_py_drop_safe() {
-                                cleanup_drop.push(pk);
+                                Ok(None) => {
+                                    let (ex, ev) = guard.insert_new(
+                                        h,
+                                        fkey.clone_with_py(py),
+                                        sval,
+                                        exp_at,
+                                        eff_ttl,
+                                        has_any_ttl,
+                                        &mut now_done,
+                                        &mut cleanup_drop,
+                                    );
+                                    expired_c = ex;
+                                    evicted_c = ev;
+                                }
+                                Err(()) => {
+                                    // Perform optimistic slow-path upsert outside lock below
+                                    // so we never create duplicate keys.
+                                    needs_slow_upsert = Some((sval, exp_at, now_done));
+                                }
                             }
                         }
-                        if entries.is_empty() {
-                            guard.inflight.remove(&h);
-                        }
+                        shard.version.fetch_add(1, Ordering::Release);
                     }
                     Ok(val_bound.unbind())
                 }
                 Err(err) => {
                     let mut guard = shard.inner.write();
-                    if let Some(entries) = guard.inflight.get_mut(&h) {
-                        if let Some(pos) =
-                            entries.iter().position(|(_, g)| Arc::ptr_eq(g, &gate))
-                        {
-                            let (old_k, _) = entries.swap_remove(pos);
-                            if let Some(pk) = old_k.into_py_drop_safe() {
-                                cleanup_drop.push(pk);
-                            }
-                        }
-                        if entries.is_empty() {
-                            guard.inflight.remove(&h);
-                        }
-                    }
+                    guard.remove_inflight_gate(h, &gate, &mut cleanup_drop);
+                    shard.version.fetch_add(1, Ordering::Release);
                     Err(err)
                 }
             };
+
+            // Perform slow-path upsert (if needed) BEFORE waking waiters so followers see the entry.
+            if let Some((sval, exp_at, mut now_done)) = needs_slow_upsert {
+                if shard.clear_epoch.load(Ordering::Acquire) == start_clear_epoch {
+                    let _ = self.put_slow_optimistic(
+                        py,
+                        shard,
+                        h,
+                        &key,
+                        &fkey,
+                        &sval,
+                        exp_at,
+                        eff_ttl,
+                        &mut now_done,
+                    );
+                }
+            }
 
             // Always wake waiters & drop displaced Python objects outside the shard lock!
             gate.notify_all();
@@ -1090,34 +1371,50 @@ impl NativeLRUCache {
         let h = compute_py_hash(&key)?;
         let fkey = FastKey::from_bound(&key);
         let shard = &self.shards[hash_to_shard(h, self.shard_mask)];
-        let now = self.maybe_now();
+        let mut now_opt: Option<Instant> = None;
 
         let fast_res = {
             let guard = shard.inner.read();
             match guard.fast_find_slot(h, &fkey) {
                 Ok(Some(slot)) => {
                     let alive = guard.nodes[slot].as_ref().is_some_and(|n| {
-                        now.is_none_or(|now_t| n.expires_at.is_none_or(|exp| now_t < exp))
+                        if let Some(exp) = n.expires_at {
+                            let now_t = *now_opt.get_or_insert_with(Instant::now);
+                            now_t < exp
+                        } else {
+                            true
+                        }
                     });
                     Some(alive)
                 }
                 Ok(None) => Some(false),
-                Err(_) => None,
+                Err(()) => None,
             }
         };
         if let Some(r) = fast_res {
             return Ok(r);
         }
 
-        let matched = self.resolve_slow_slot(py, shard, h, &key)?;
+        let (_, candidates) = Self::snapshot_slow_candidates(py, shard, h);
+        let matched = Self::match_py_key_in_slots(py, &key, &candidates)?;
         let Some((slot, expected_k)) = matched else {
             return Ok(false);
         };
         let guard = shard.inner.read();
-        Ok(guard.nodes[slot].as_ref().is_some_and(|n| {
-            Self::key_matches_slot(&n.key, &expected_k)
-                && now.is_none_or(|now_t| n.expires_at.is_none_or(|exp| now_t < exp))
-        }))
+        Ok(guard
+            .nodes
+            .get(slot)
+            .and_then(|o| o.as_ref())
+            .is_some_and(|n| {
+                Self::key_matches_slot(&n.key, &expected_k)
+                    && match n.expires_at {
+                        Some(exp) => {
+                            let now_t = *now_opt.get_or_insert_with(Instant::now);
+                            now_t < exp
+                        }
+                        None => true,
+                    }
+            }))
     }
 
     pub fn delete(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<bool> {
@@ -1131,10 +1428,11 @@ impl NativeLRUCache {
             match guard.fast_find_slot(h, &fkey) {
                 Ok(Some(slot)) => {
                     guard.remove_slot(slot, &mut to_drop);
+                    shard.version.fetch_add(1, Ordering::Release);
                     Some(true)
                 }
                 Ok(None) => Some(false),
-                Err(_) => None,
+                Err(()) => None,
             }
         };
         drop(to_drop);
@@ -1142,25 +1440,69 @@ impl NativeLRUCache {
             return Ok(r);
         }
 
-        let matched = self.resolve_slow_slot(py, shard, h, &key)?;
-        let Some((slot, expected_k)) = matched else {
-            return Ok(false);
-        };
-        let mut to_drop2: Vec<Py<PyAny>> = Vec::new();
-        let removed = {
-            let mut guard = shard.inner.write();
-            if guard.nodes[slot]
-                .as_ref()
-                .is_some_and(|n| Self::key_matches_slot(&n.key, &expected_k))
-            {
-                guard.remove_slot(slot, &mut to_drop2);
-                true
-            } else {
-                false
+        for attempt in 0..DEFAULT_MAX_RETRIES {
+            let (snap_ver, candidates) = Self::snapshot_slow_candidates(py, shard, h);
+            let matched = Self::match_py_key_in_slots(py, &key, &candidates)?;
+            let Some((slot, expected_k)) = matched else {
+                return Ok(false);
+            };
+            let mut to_drop2: Vec<Py<PyAny>> = Vec::new();
+            let outcome = {
+                let mut guard = shard.inner.write();
+                if shard.version.load(Ordering::Acquire) != snap_ver {
+                    None
+                } else if guard
+                    .nodes
+                    .get(slot)
+                    .and_then(|o| o.as_ref())
+                    .is_some_and(|n| Self::key_matches_slot(&n.key, &expected_k))
+                {
+                    guard.remove_slot(slot, &mut to_drop2);
+                    shard.version.fetch_add(1, Ordering::Release);
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            };
+            drop(to_drop2);
+            if let Some(removed) = outcome {
+                return Ok(removed);
             }
-        };
-        drop(to_drop2);
-        Ok(removed)
+            backoff_spin(attempt);
+        }
+        Err(PyRuntimeError::new_err(
+            "NativeLRUCache.delete() exceeded max retries under extreme contention",
+        ))
+    }
+
+    pub fn __contains__(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<bool> {
+        self.contains(py, key)
+    }
+
+    pub fn __getitem__(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let sentinel = PyTuple::empty(py).into_any().unbind();
+        let sentinel_ptr = sentinel.as_ptr();
+        let res = self.get(py, key.clone(), Some(sentinel))?;
+        if res.as_ptr() == sentinel_ptr {
+            return Err(PyKeyError::new_err(key.unbind()));
+        }
+        Ok(res)
+    }
+
+    pub fn __setitem__(
+        &self,
+        py: Python<'_>,
+        key: Bound<'_, PyAny>,
+        value: Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.put(py, key, value, None)
+    }
+
+    pub fn __delitem__(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<()> {
+        if !self.delete(py, key.clone())? {
+            return Err(PyKeyError::new_err(key.unbind()));
+        }
+        Ok(())
     }
 
     #[pyo3(signature = (keys, default = None))]
@@ -1218,6 +1560,7 @@ impl NativeLRUCache {
         let mut to_drop: Vec<Py<PyAny>> = Vec::new();
         for shard in &self.shards {
             let mut guard = shard.inner.write();
+            shard.clear_epoch.fetch_add(1, Ordering::AcqRel);
             for n in guard.nodes.drain(..).flatten() {
                 if let Some(pk) = n.key.into_py_drop_safe() {
                     to_drop.push(pk);
@@ -1232,12 +1575,25 @@ impl NativeLRUCache {
             guard.tail = None;
             guard.hand = None;
             guard.len = 0;
+            if guard.nodes.capacity() > 64 {
+                guard.nodes.shrink_to(64);
+            }
+            if guard.free_list.capacity() > 64 {
+                guard.free_list.shrink_to(64);
+            }
+            if guard.index.capacity() > 64 {
+                guard.index.shrink_to(64);
+            }
+            if guard.inflight.capacity() > 64 {
+                guard.inflight.shrink_to(64);
+            }
+            shard.version.fetch_add(1, Ordering::Release);
         }
         drop(to_drop);
     }
 
     pub fn purge_expired(&self) -> u64 {
-        if !self.has_ttl.load(Ordering::Relaxed) {
+        if !self.has_ttl.load(Ordering::Acquire) {
             return 0;
         }
         let now = Instant::now();
@@ -1248,6 +1604,7 @@ impl NativeLRUCache {
             let count = guard.purge_expired_locked(now, &mut to_drop);
             if count > 0 {
                 shard.expirations.fetch_add(count, Ordering::Relaxed);
+                shard.version.fetch_add(1, Ordering::Release);
                 total += count;
             }
         }
@@ -1256,13 +1613,19 @@ impl NativeLRUCache {
     }
 
     pub fn __len__(&self) -> usize {
-        let now = self.maybe_now();
+        let check_ttl = self.has_ttl.load(Ordering::Acquire);
+        let mut now_opt: Option<Instant> = None;
         let mut total = 0usize;
         for shard in &self.shards {
             let guard = shard.inner.read();
-            if let Some(now_t) = now {
+            if check_ttl {
                 for n in guard.nodes.iter().flatten() {
-                    if n.expires_at.is_none_or(|exp| now_t < exp) {
+                    if let Some(exp) = n.expires_at {
+                        let now_t = *now_opt.get_or_insert_with(Instant::now);
+                        if now_t < exp {
+                            total += 1;
+                        }
+                    } else {
                         total += 1;
                     }
                 }

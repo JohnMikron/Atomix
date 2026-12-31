@@ -266,16 +266,16 @@ def test_lru_cache_sieve_lru_tti_singleflight_and_batch() -> None:
         if HAS_NATIVE:
             assert cache.stats()["backend"] == "rust"
 
-    # TTI (time-to-idle): repeated gets extend expiration
+    # TTI (time-to-idle): repeated gets extend expiration (generous margin for CI VMs)
     tti_cache: ThreadSafeLRUCache[str, str] = ThreadSafeLRUCache(
-        maxsize=8, ttl=0.15, num_shards=1, policy="sieve", tti=True
+        maxsize=8, ttl=0.40, num_shards=1, policy="sieve", tti=True
     )
     tti_cache.put("hot", "alive")
-    time.sleep(0.08)
-    assert tti_cache.get("hot") == "alive"  # refreshes idle timer
-    time.sleep(0.09)
-    assert tti_cache.get("hot") == "alive"  # still alive (total 0.17s > 0.15s)
     time.sleep(0.18)
+    assert tti_cache.get("hot") == "alive"  # refreshes idle timer
+    time.sleep(0.24)
+    assert tti_cache.get("hot") == "alive"  # still alive (total 0.42s > 0.40s)
+    time.sleep(0.45)
     assert tti_cache.get("hot") is None  # expired after idle window
 
     # Singleflight coalescing on NativeLRUCache
@@ -353,7 +353,7 @@ def test_caller_control_flags_and_assert_nogil_rust() -> None:
         with pytest.raises(RuntimeError):
             assert_nogil_rust()
 
-    assert atomix_stm.__version__ == "5.1.0"
+    assert atomix_stm.__version__ == "5.1.1"
     if HAS_NATIVE:
         assert NativeLRUCache is not None
 

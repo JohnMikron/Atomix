@@ -42,7 +42,8 @@ class _SafeStreamHandler(logging.StreamHandler[Any]):
 
 
 logger = logging.getLogger("atomix_stm.core")
-logger.setLevel(logging.INFO)
+_env_log_level = os.getenv("ATOMIX_LOG_LEVEL", "WARNING").upper()
+logger.setLevel(getattr(logging, _env_log_level, logging.WARNING))
 
 if not logger.handlers:
     handler = _SafeStreamHandler()
@@ -840,13 +841,14 @@ class TransactionCoordinator:
 
 def _cleanup() -> None:
     try:
-        coordinator = TransactionCoordinator()
-        coordinator._reaper.stop()
+        coordinator = TransactionCoordinator._instance
+        if coordinator is not None:
+            coordinator._reaper.stop()
         from .primitives import STMAgent
 
         if hasattr(STMAgent, "_agent_pool") and STMAgent._agent_pool is not None:
             STMAgent._agent_pool.shutdown(wait=False)
-        _safe_log_info("STM cleanup complete")
+        _safe_log_debug("STM cleanup complete")
     except Exception as e:
         _safe_log_debug(f"Cleanup error (safe to ignore): {e}")
 

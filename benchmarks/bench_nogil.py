@@ -910,7 +910,7 @@ def run_three_way_stdlib(n_threads: int, quick: bool) -> None:
     ts_lru_tps = n / t
 
     print(
-        f"{'Workload':<30} | {'Lock+stdlib':>13} | {'Bare 3.14t dict':>15} | {'Atomix v5.1.0':>14} | {'vs Lock':>8}"
+        f"{'Workload':<30} | {'Lock+stdlib':>13} | {'Bare 3.14t dict':>15} | {'Atomix v5.1.1':>14} | {'vs Lock':>8}"
     )
     print("-" * 92)
     print(

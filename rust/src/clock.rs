@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Eliminates all lock contention on transaction start (`now`) and uses a single
 /// hardware `fetch_add` instruction on write commits (`advance`).
 #[pyclass(frozen)]
-#[repr(align(64))]
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), repr(align(128)))]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "arm64ec")), repr(align(64)))]
 pub struct NativeClock {
     clock: AtomicU64,
 }
@@ -42,7 +43,8 @@ impl NativeClock {
 
 /// Cache-line padded hardware atomic monotonic ID generator for transactions/refs.
 #[pyclass(frozen)]
-#[repr(align(64))]
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "arm64ec"), repr(align(128)))]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "arm64ec")), repr(align(64)))]
 pub struct NativeTxIdGenerator {
     next: AtomicU64,
 }

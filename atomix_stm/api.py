@@ -266,7 +266,7 @@ def dump_stm_stats(filepath: Optional[str] = None) -> str:
 
 def reset_stm() -> None:
     TransactionCoordinator().reset()
-    logger.info("STM state reset")
+    logger.debug("STM state reset")
 
 
 @dataclass
