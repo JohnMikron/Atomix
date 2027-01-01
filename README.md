@@ -26,13 +26,13 @@ Measured on **Python 3.14.5t (`GIL enabled: False`)**, 8 threads — comparing `
 
 ---
 
-## Installation (17 Prebuilt Wheels + sdist on PyPI)
+## Installation (14 Prebuilt Wheels & sdist on PyPI)
 
 ```bash
 pip install atomix-stm
 ```
 
-Ships **16 prebuilt `gil_used=false` native Rust wheels** covering `3.13`, `3.13t`, `3.14`, and `3.14t` across **Linux `x86_64`**, **Linux `aarch64` (AWS Graviton / Mac Docker)**, **macOS Apple Silicon (`arm64`)**, and **Windows (`amd64`)**, plus a universal `py3-none-any` fallback wheel and `.tar.gz` sdist — all published via **PEP 740 PyPI Trusted Publishing (OIDC)** with SHA-pinned GitHub Actions.
+Ships **12 prebuilt `gil_used=false` native Rust wheels** covering `3.13`, `3.14`, and `3.14t` across **Linux `x86_64`**, **Linux `aarch64` (AWS Graviton / Mac Docker)**, **macOS Apple Silicon (`arm64`)**, and **Windows (`amd64`)**, plus a universal `py3-none-any` fallback wheel and `.tar.gz` sdist — all published via **PEP 740 PyPI Trusted Publishing (OIDC)** with SHA-pinned GitHub Actions.
 
 ```python
 from atomix_stm import assert_nogil_rust, get_backend_info
@@ -60,7 +60,7 @@ sessions.compute("expired", lambda _: REMOVE)
 
 # Hardware-atomic counter (Rust AtomicI64) + refcount-free per-thread handle
 requests = AtomicCounter(0)
-h = requests.handle()  # Give each worker its own handle for 11M+ ops/s scaling
+h = requests.handle()  # Give each worker its own handle for 28M+ ops/s scaling
 h.inc()
 
 # Safe-Rust sharded SIEVE/LRU cache with TTL/TTI & singleflight (zero cache stampedes)
